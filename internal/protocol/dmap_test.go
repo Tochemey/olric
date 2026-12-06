@@ -23,6 +23,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/redis/go-redis/v9"
 	"github.com/stretchr/testify/require"
 	"github.com/tidwall/redcon"
 )
@@ -416,6 +417,152 @@ func TestProtocol_GetPut_RW(t *testing.T) {
 	require.Equal(t, "my-key", parsed.Key)
 	require.Equal(t, []byte("my-value"), parsed.Value)
 	require.True(t, parsed.Raw)
+}
+
+func TestProtocol_CompareAndSwap_Absent(t *testing.T) {
+	casCmd := NewCompareAndSwap("my-dmap", "my-key", nil, []byte("my-value"))
+
+	cmd := stringToCommand(casCmd.Command(context.Background()).String())
+	parsed, err := ParseCompareAndSwapCommand(cmd)
+	require.NoError(t, err)
+
+	require.Equal(t, "my-dmap", parsed.DMap)
+	require.Equal(t, "my-key", parsed.Key)
+	require.Equal(t, []byte("my-value"), parsed.Value)
+	require.Nil(t, parsed.Expected)
+}
+
+func TestProtocol_CompareAndSwap_Expected(t *testing.T) {
+	casCmd := NewCompareAndSwap("my-dmap", "my-key", []byte("old-value"), []byte("my-value"))
+
+	cmd := stringToCommand(casCmd.Command(context.Background()).String())
+	parsed, err := ParseCompareAndSwapCommand(cmd)
+	require.NoError(t, err)
+
+	require.Equal(t, []byte("my-value"), parsed.Value)
+	require.Equal(t, []byte("old-value"), parsed.Expected)
+}
+
+func TestProtocol_CompareAndSwap_EmptyExpected(t *testing.T) {
+	casCmd := NewCompareAndSwap("my-dmap", "my-key", []byte{}, []byte("my-value"))
+	require.Contains(t, casCmd.Command(context.Background()).Args(), "EXPECTED")
+
+	cmd := redcon.Command{Args: [][]byte{
+		[]byte(DMap.CompareAndSwap), []byte("my-dmap"), []byte("my-key"), []byte("my-value"), []byte("EXPECTED"), nil,
+	}}
+	parsed, err := ParseCompareAndSwapCommand(cmd)
+	require.NoError(t, err)
+
+	require.NotNil(t, parsed.Expected)
+	require.Empty(t, parsed.Expected)
+}
+
+func TestProtocol_CompareAndSwap_TTL(t *testing.T) {
+	t.Run("EX", func(t *testing.T) {
+		casCmd := NewCompareAndSwap("my-dmap", "my-key", nil, []byte("my-value")).SetEX(10)
+		parsed, err := ParseCompareAndSwapCommand(stringToCommand(casCmd.Command(context.Background()).String()))
+		require.NoError(t, err)
+		require.Equal(t, float64(10), parsed.EX)
+	})
+
+	t.Run("PX", func(t *testing.T) {
+		casCmd := NewCompareAndSwap("my-dmap", "my-key", nil, []byte("my-value")).SetPX(100)
+		parsed, err := ParseCompareAndSwapCommand(stringToCommand(casCmd.Command(context.Background()).String()))
+		require.NoError(t, err)
+		require.Equal(t, int64(100), parsed.PX)
+	})
+
+	t.Run("EXAT", func(t *testing.T) {
+		casCmd := NewCompareAndSwap("my-dmap", "my-key", nil, []byte("my-value")).SetEXAT(1700000000)
+		parsed, err := ParseCompareAndSwapCommand(stringToCommand(casCmd.Command(context.Background()).String()))
+		require.NoError(t, err)
+		require.Equal(t, float64(1700000000), parsed.EXAT)
+	})
+
+	t.Run("PXAT", func(t *testing.T) {
+		casCmd := NewCompareAndSwap("my-dmap", "my-key", []byte("old-value"), []byte("my-value")).SetPXAT(1700000000000)
+		parsed, err := ParseCompareAndSwapCommand(stringToCommand(casCmd.Command(context.Background()).String()))
+		require.NoError(t, err)
+		require.Equal(t, int64(1700000000000), parsed.PXAT)
+		require.Equal(t, []byte("old-value"), parsed.Expected)
+	})
+}
+
+func TestProtocol_CompareAndSwap_Forwarded(t *testing.T) {
+	casCmd := NewCompareAndSwap("my-dmap", "my-key", []byte("old-value"), []byte("my-value"))
+	parsed, err := ParseCompareAndSwapCommand(stringToCommand(casCmd.Command(context.Background()).String()))
+	require.NoError(t, err)
+	require.False(t, parsed.Forwarded)
+
+	casCmd.SetPX(100).SetForwarded()
+	parsed, err = ParseCompareAndSwapCommand(stringToCommand(casCmd.Command(context.Background()).String()))
+	require.NoError(t, err)
+	require.True(t, parsed.Forwarded)
+	require.Equal(t, int64(100), parsed.PX)
+	require.Equal(t, []byte("old-value"), parsed.Expected)
+}
+
+func TestProtocol_CompareAndSwap_NoRetry(t *testing.T) {
+	var cmd redis.Cmder = NewCompareAndSwap("my-dmap", "my-key", nil, []byte("my-value")).Command(context.Background())
+	require.True(t, cmd.NoRetry(), "a DM.CAS that may have been applied must not be sent again")
+}
+
+func TestProtocol_ParseCompareAndSwapCommand_Errors(t *testing.T) {
+	testCases := []struct {
+		name string
+		args []string
+	}{
+		{name: "wrong number of arguments", args: []string{DMap.CompareAndSwap, "my-dmap", "my-key"}},
+		{name: "option without argument", args: []string{DMap.CompareAndSwap, "my-dmap", "my-key", "my-value", "EX"}},
+		{name: "unknown option", args: []string{DMap.CompareAndSwap, "my-dmap", "my-key", "my-value", "NX", "1"}},
+		{name: "invalid EX", args: []string{DMap.CompareAndSwap, "my-dmap", "my-key", "my-value", "EX", "x"}},
+		{name: "invalid PX", args: []string{DMap.CompareAndSwap, "my-dmap", "my-key", "my-value", "PX", "x"}},
+		{name: "invalid EXAT", args: []string{DMap.CompareAndSwap, "my-dmap", "my-key", "my-value", "EXAT", "x"}},
+		{name: "invalid PXAT", args: []string{DMap.CompareAndSwap, "my-dmap", "my-key", "my-value", "PXAT", "x"}},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			var cmd redcon.Command
+			for _, arg := range tc.args {
+				cmd.Args = append(cmd.Args, []byte(arg))
+			}
+
+			_, err := ParseCompareAndSwapCommand(cmd)
+			require.Error(t, err)
+		})
+	}
+}
+
+func TestProtocol_ParseCompareAndSwapReply(t *testing.T) {
+	t.Run("Swapped", func(t *testing.T) {
+		swapped, current, err := ParseCompareAndSwapReply([]any{int64(1), nil})
+		require.NoError(t, err)
+		require.True(t, swapped)
+		require.Nil(t, current)
+	})
+
+	t.Run("Mismatch with current entry", func(t *testing.T) {
+		swapped, current, err := ParseCompareAndSwapReply([]any{int64(0), "encoded-entry"})
+		require.NoError(t, err)
+		require.False(t, swapped)
+		require.Equal(t, []byte("encoded-entry"), current)
+	})
+
+	t.Run("Wrong length", func(t *testing.T) {
+		_, _, err := ParseCompareAndSwapReply([]any{int64(1)})
+		require.Error(t, err)
+	})
+
+	t.Run("Wrong swap flag type", func(t *testing.T) {
+		_, _, err := ParseCompareAndSwapReply([]any{"1", nil})
+		require.Error(t, err)
+	})
+
+	t.Run("Wrong current entry type", func(t *testing.T) {
+		_, _, err := ParseCompareAndSwapReply([]any{int64(0), int64(1)})
+		require.Error(t, err)
+	})
 }
 
 func TestProtocol_IncrByFloat(t *testing.T) {

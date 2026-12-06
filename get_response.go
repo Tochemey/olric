@@ -203,3 +203,21 @@ func (g *GetResponse) Timestamp() int64 {
 func (g *GetResponse) Partition() uint64 {
 	return g.partition
 }
+
+// RawValue returns the stored value bytes, before decoding: the bytes
+// DMap.CompareAndSwap compares its expected argument against, so passing them
+// back makes a conditional write of the value this response read. The slice
+// is never nil, even for an empty value, because a nil expected asks
+// CompareAndSwap for an absent key. It returns nil when the response holds no
+// entry.
+func (x *GetResponse) RawValue() []byte {
+	if x.entry == nil {
+		return nil
+	}
+
+	if value := x.entry.Value(); value != nil {
+		return value
+	}
+
+	return []byte{}
+}

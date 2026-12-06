@@ -338,6 +338,69 @@ func (dm *ClusterDMap) GetPut(ctx context.Context, key string, value interface{}
 	}, nil
 }
 
+// writeCompareAndSwapCommand builds the DM.CAS command for a compare-and-swap
+// of key, carrying the expiry options of c.
+func (x *ClusterDMap) writeCompareAndSwapCommand(c *dmap.PutConfig, key string, expected, value []byte) *protocol.CompareAndSwap {
+	cmd := protocol.NewCompareAndSwap(x.name, key, expected, value)
+	switch {
+	case c.HasEX:
+		cmd.SetEX(c.EX.Seconds())
+	case c.HasPX:
+		cmd.SetPX(c.PX.Milliseconds())
+	case c.HasEXAT:
+		cmd.SetEXAT(c.EXAT.Seconds())
+	case c.HasPXAT:
+		cmd.SetPXAT(c.PXAT.Milliseconds())
+	}
+
+	return cmd
+}
+
+// CompareAndSwap atomically sets the key to value only when the key holds
+// expected. See DMap.CompareAndSwap for the details.
+func (x *ClusterDMap) CompareAndSwap(ctx context.Context, key string, expected []byte, value any, options ...PutOption) (bool, *GetResponse, error) {
+	rc, err := x.clusterClient.smartPick(x.name, key)
+	if err != nil {
+		return false, nil, err
+	}
+
+	valueBuf := pool.Get()
+	defer pool.Put(valueBuf)
+
+	enc := resp.New(valueBuf)
+	if err := enc.Encode(value); err != nil {
+		return false, nil, err
+	}
+
+	var pc dmap.PutConfig
+	for _, opt := range options {
+		opt(&pc)
+	}
+
+	cmd := x.writeCompareAndSwapCommand(&pc, key, expected, valueBuf.Bytes()).Command(ctx)
+	if err := rc.Process(ctx, cmd); err != nil {
+		return false, nil, processProtocolError(err)
+	}
+
+	items, err := cmd.Slice()
+	if err != nil {
+		return false, nil, processProtocolError(err)
+	}
+
+	swapped, raw, err := protocol.ParseCompareAndSwapReply(items)
+	if err != nil {
+		return false, nil, err
+	}
+
+	if raw == nil {
+		return swapped, nil, nil
+	}
+
+	current := x.newEntry()
+	current.Decode(raw)
+	return swapped, &GetResponse{entry: current}, nil
+}
+
 // IncrByFloat atomically increments the key by delta. The return value is the new value
 // after being incremented or an error.
 func (dm *ClusterDMap) IncrByFloat(ctx context.Context, key string, delta float64) (float64, error) {

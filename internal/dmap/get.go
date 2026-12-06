@@ -18,6 +18,7 @@
 package dmap
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -139,6 +140,12 @@ func (dm *DMap) lookupOnThisNode(hkey uint64, key string) *version {
 		}
 		return dm.valueToVersion(nil)
 	}
+
+	// The storage hands out a slice of its own memory, which later writes and
+	// compaction reuse once the fragment lock is released. The caller gets a
+	// copy taken under the lock, so a value it keeps or changes stays its own.
+	value.SetValue(bytes.Clone(value.Value()))
+
 	// We found the key
 	//
 	// LRU and MaxIdleDuration eviction policies are only valid on

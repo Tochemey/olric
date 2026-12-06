@@ -19,10 +19,12 @@ package dmap
 
 import (
 	"strconv"
+	"time"
 
 	"github.com/tidwall/redcon"
 
 	"github.com/tochemey/olric/internal/protocol"
+	"github.com/tochemey/olric/pkg/storage"
 )
 
 func (s *Service) incrDecrCommon(cmd, dmap, key string, delta int) (int, error) {
@@ -98,6 +100,79 @@ func (s *Service) getPutCommandHandler(conn redcon.Conn, cmd redcon.Command) {
 	}
 
 	conn.WriteBulk(old.Value())
+}
+
+// compareAndSwapCommandHandler serves DM.CAS. A member that does not own the
+// key forwards the command to the partition owner, which compares and writes
+// under the key's atomic lock. A command another member already forwarded is
+// never forwarded again: a member that does not own its key refuses it with
+// ErrNotPartitionOwner. The reply format is described on
+// protocol.CompareAndSwap.
+func (x *Service) compareAndSwapCommandHandler(conn redcon.Conn, cmd redcon.Command) {
+	casCmd, err := protocol.ParseCompareAndSwapCommand(cmd)
+	if err != nil {
+		protocol.WriteError(conn, err)
+		return
+	}
+
+	dm, err := x.getOrCreateDMap(casCmd.DMap)
+	if err != nil {
+		protocol.WriteError(conn, err)
+		return
+	}
+
+	var pc PutConfig
+	switch {
+	case casCmd.EX != 0:
+		pc.HasEX = true
+		pc.EX = time.Duration(casCmd.EX * float64(time.Second))
+	case casCmd.PX != 0:
+		pc.HasPX = true
+		pc.PX = time.Duration(casCmd.PX * int64(time.Millisecond))
+	case casCmd.EXAT != 0:
+		pc.HasEXAT = true
+		pc.EXAT = time.Duration(casCmd.EXAT * float64(time.Second))
+	case casCmd.PXAT != 0:
+		pc.HasPXAT = true
+		pc.PXAT = time.Duration(casCmd.PXAT * int64(time.Millisecond))
+	}
+
+	e := newEnv(x.ctx)
+	e.dmap = casCmd.DMap
+	e.key = casCmd.Key
+	e.value = casCmd.Value
+	e.putConfig = &pc
+
+	var (
+		swapped bool
+		current storage.Entry
+	)
+
+	if casCmd.Forwarded {
+		swapped, current, err = dm.compareAndSwapOnOwner(e, casCmd.Expected)
+	} else {
+		swapped, current, err = dm.compareAndSwap(e, casCmd.Expected)
+	}
+
+	if err != nil {
+		protocol.WriteError(conn, err)
+		return
+	}
+
+	conn.WriteArray(2)
+
+	if swapped {
+		conn.WriteInt(1)
+	} else {
+		conn.WriteInt(0)
+	}
+
+	if current == nil {
+		conn.WriteNull()
+		return
+	}
+
+	conn.WriteBulk(current.Encode())
 }
 
 func (s *Service) incrByFloatCommandHandler(conn redcon.Conn, cmd redcon.Command) {

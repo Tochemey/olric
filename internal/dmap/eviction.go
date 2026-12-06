@@ -56,6 +56,12 @@ func (dm *DMap) isKeyIdleOnFragment(hkey uint64, f *fragment) bool {
 }
 
 func (dm *DMap) isKeyIdle(hkey uint64) bool {
+	// Every read on the owner asks; without an idle limit it must not take
+	// the fragment's write lock to learn the answer is no.
+	if dm.config == nil || dm.config.maxIdleDuration == 0 {
+		return false
+	}
+
 	part := dm.getPartitionByHKey(hkey, partitions.PRIMARY)
 	f, err := dm.loadFragment(part)
 	if errors.Is(err, errFragmentNotFound) {

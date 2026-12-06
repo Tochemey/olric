@@ -18,15 +18,28 @@
 package dmap
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
 	"time"
 
+	"github.com/tochemey/olric/internal/discovery"
 	"github.com/tochemey/olric/internal/protocol"
 	"github.com/tochemey/olric/internal/resp"
 	"github.com/tochemey/olric/internal/util"
 	"github.com/tochemey/olric/pkg/storage"
+)
+
+const (
+	// compareAndSwapMinRetryDelay is the first wait before retrying a
+	// compare-and-swap that the member taken for the partition owner refused
+	// because its routing table names another owner.
+	compareAndSwapMinRetryDelay = 25 * time.Millisecond
+
+	// compareAndSwapMaxRetryDelay caps the doubling wait between those retries,
+	// so a retry follows soon after the routing tables agree again.
+	compareAndSwapMaxRetryDelay = 500 * time.Millisecond
 )
 
 func (dm *DMap) loadCurrentAtomicInt(e *env) (int, int64, error) {
@@ -228,4 +241,195 @@ func (dm *DMap) IncrByFloat(ctx context.Context, key string, delta float64) (flo
 	e.dmap = dm.name
 	e.key = key
 	return dm.atomicIncrByFloat(e, delta)
+}
+
+// compareAndSwapOnOwner compares and writes e.key on this member, setting
+// e.hkey. It returns ErrNotPartitionOwner, without comparing or writing, when
+// this member's routing table names another partition owner for the key. It
+// holds the key's atomic lock, the one Incr, Decr, GetPut and IncrByFloat
+// take, across the read and the write, so no other atomic operation on the
+// key runs in between.
+// A nil expected requires the key to be absent; any other value requires the
+// key to hold exactly those bytes. It reports whether the value was written
+// and, on a mismatch, the entry the key holds, nil when the key is absent.
+func (x *DMap) compareAndSwapOnOwner(e *env, expected []byte) (bool, storage.Entry, error) {
+	atomicKey := e.dmap + e.key
+	x.s.locker.Lock(atomicKey)
+
+	defer func() {
+		if err := x.s.locker.Unlock(atomicKey); err != nil {
+			x.s.log.V(3).Printf("[ERROR] Failed to release the fine grained lock for key: %s on DMap: %s: %v", e.key, e.dmap, err)
+		}
+	}()
+
+	// Checked under the lock: the owner may change while the call waits
+	// behind another one on the key.
+	e.hkey = x.s.hkey(e.dmap, e.key)
+	if !x.s.primary.PartitionByHKey(e.hkey).Owner().CompareByName(x.s.rt.This()) {
+		return false, nil, ErrNotPartitionOwner
+	}
+
+	// Read as the owner it just checked it is: Get would hash the key again
+	// and, should the owner change meanwhile, read another member's copy
+	// under this member's lock.
+	current, err := x.getOnCluster(e.ctx, e.hkey, e.key)
+	if errors.Is(err, ErrKeyNotFound) {
+		current, err = nil, nil
+	}
+
+	if err != nil {
+		return false, nil, err
+	}
+
+	switch {
+	case current == nil && expected != nil:
+		return false, nil, nil
+	case current != nil && (expected == nil || !bytes.Equal(current.Value(), expected)):
+		return false, current, nil
+	}
+
+	if err := x.put(e); err != nil {
+		return false, nil, err
+	}
+
+	return true, nil, nil
+}
+
+// compareAndSwap runs a compare-and-swap of e.key on the key's partition owner:
+// in place when this member owns the key, otherwise by forwarding DM.CAS to the
+// owner once, so the atomic lock is always taken on the owner whichever member
+// the request reached first. When the owner refuses with ErrNotPartitionOwner,
+// which it does only before comparing or writing, it resolves the owner again
+// and retries with a growing wait, until the routing tables agree or the time
+// remoteCallContext allows runs out. No other error is retried: a call that
+// failed otherwise may have written the value. Its results are those of
+// compareAndSwapOnOwner.
+func (x *DMap) compareAndSwap(e *env, expected []byte) (bool, storage.Entry, error) {
+	swapped, current, err := x.compareAndSwapOnOwner(e, expected)
+	if !errors.Is(err, ErrNotPartitionOwner) {
+		return swapped, current, err
+	}
+
+	// Only a call that leaves this member needs the bounded context; the
+	// local swap above must not pay for one it never uses.
+	ctx, cancel := x.s.remoteCallContext(e.ctx)
+	defer cancel()
+
+	retryDelay := compareAndSwapMinRetryDelay
+
+	for {
+		owner := x.s.primary.PartitionByHKey(e.hkey).Owner()
+		if owner.CompareByName(x.s.rt.This()) {
+			swapped, current, err = x.compareAndSwapOnOwner(e, expected)
+		} else {
+			swapped, current, err = x.forwardCompareAndSwap(ctx, owner, e, expected)
+		}
+
+		if !errors.Is(err, ErrNotPartitionOwner) {
+			return swapped, current, err
+		}
+
+		select {
+		case <-ctx.Done():
+			return false, nil, err
+		case <-time.After(retryDelay):
+		}
+
+		retryDelay = min(2*retryDelay, compareAndSwapMaxRetryDelay)
+	}
+}
+
+// forwardCompareAndSwap sends the compare-and-swap of e to owner, marked as
+// forwarded so that owner runs it or refuses it with ErrNotPartitionOwner but
+// never forwards it again. Its results are those of compareAndSwapOnOwner on
+// owner.
+func (x *DMap) forwardCompareAndSwap(ctx context.Context, owner discovery.Member, e *env, expected []byte) (bool, storage.Entry, error) {
+	cmd := x.writeCompareAndSwapCommand(e, expected).Command(ctx)
+	rc := x.s.client.Get(owner.String())
+	if err := rc.Process(ctx, cmd); err != nil {
+		return false, nil, protocol.ConvertError(err)
+	}
+
+	items, err := cmd.Slice()
+	if err != nil {
+		return false, nil, protocol.ConvertError(err)
+	}
+
+	swapped, raw, err := protocol.ParseCompareAndSwapReply(items)
+	if err != nil {
+		return false, nil, err
+	}
+
+	if raw == nil {
+		return swapped, nil, nil
+	}
+
+	current := x.engine.NewEntry()
+	current.Decode(raw)
+	return swapped, current, nil
+}
+
+// writeCompareAndSwapCommand builds the DM.CAS command that forwards the
+// compare-and-swap of e to the partition owner, marked as forwarded and
+// carrying the expiry of e.putConfig.
+func (x *DMap) writeCompareAndSwapCommand(e *env, expected []byte) *protocol.CompareAndSwap {
+	cmd := protocol.NewCompareAndSwap(e.dmap, e.key, expected, e.value).SetForwarded()
+	switch {
+	case e.putConfig.HasEX:
+		cmd.SetEX(e.putConfig.EX.Seconds())
+	case e.putConfig.HasPX:
+		cmd.SetPX(e.putConfig.PX.Milliseconds())
+	case e.putConfig.HasEXAT:
+		cmd.SetEXAT(e.putConfig.EXAT.Seconds())
+	case e.putConfig.HasPXAT:
+		cmd.SetPXAT(e.putConfig.PXAT.Milliseconds())
+	}
+
+	return cmd
+}
+
+// CompareAndSwap writes value to key only when the key holds expected, the raw
+// value bytes a previous read returned. A nil expected requires the key to be
+// absent; a non-nil empty slice requires the key to hold an empty value. The
+// comparison and the write run on the key's partition owner under the key's
+// atomic lock, wherever the call is made, so concurrent compare-and-swaps of a
+// key are serialized across the cluster while the members agree on the owner.
+//
+// It returns true and a nil entry when the value was written. On a mismatch it
+// returns false and the entry the key holds, nil when the key is absent, so a
+// caller can retry without another read. Only the expiry options of cfg apply,
+// as they do for Put.
+func (x *DMap) CompareAndSwap(ctx context.Context, key string, expected []byte, value any, cfg *PutConfig) (bool, storage.Entry, error) {
+	valueBuf := pool.Get()
+	defer pool.Put(valueBuf)
+
+	enc := resp.New(valueBuf)
+	if err := enc.Encode(value); err != nil {
+		return false, nil, err
+	}
+
+	if cfg == nil {
+		cfg = &PutConfig{}
+	}
+
+	e := newEnv(ctx)
+	e.dmap = x.name
+	e.key = key
+	e.value = make([]byte, valueBuf.Len())
+	copy(e.value, valueBuf.Bytes())
+
+	// NX and XX would contradict the comparison, which already decides whether
+	// the key may be written, and the forwarded command cannot carry them.
+	e.putConfig = &PutConfig{
+		HasEX:   cfg.HasEX,
+		EX:      cfg.EX,
+		HasPX:   cfg.HasPX,
+		PX:      cfg.PX,
+		HasEXAT: cfg.HasEXAT,
+		EXAT:    cfg.EXAT,
+		HasPXAT: cfg.HasPXAT,
+		PXAT:    cfg.PXAT,
+	}
+
+	return x.compareAndSwap(e, expected)
 }

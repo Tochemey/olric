@@ -27,6 +27,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/tochemey/olric/internal/dmap"
+	"github.com/tochemey/olric/internal/kvstore/entry"
 	"github.com/tochemey/olric/internal/ptr"
 	"github.com/tochemey/olric/internal/resp"
 	"github.com/tochemey/olric/internal/testcluster"
@@ -391,4 +392,24 @@ func (mt *myType) UnmarshalBinary(data []byte) error {
 func TestGetResponse_Partition(t *testing.T) {
 	gr := &GetResponse{partition: 99}
 	require.Equal(t, uint64(99), gr.Partition())
+}
+
+func TestGetResponse_RawValue(t *testing.T) {
+	t.Run("No entry", func(t *testing.T) {
+		gr := &GetResponse{}
+		require.Nil(t, gr.RawValue())
+	})
+
+	t.Run("Empty value", func(t *testing.T) {
+		gr := &GetResponse{entry: entry.New()}
+		require.NotNil(t, gr.RawValue())
+		require.Empty(t, gr.RawValue())
+	})
+
+	t.Run("Value", func(t *testing.T) {
+		e := entry.New()
+		e.SetValue([]byte("my-value"))
+		gr := &GetResponse{entry: e}
+		require.Equal(t, []byte("my-value"), gr.RawValue())
+	})
 }

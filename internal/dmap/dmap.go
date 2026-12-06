@@ -33,6 +33,11 @@ var (
 	ErrKeyNotFound  = errors.New("key not found")
 	ErrDMapNotFound = errors.New("dmap not found")
 	ErrServerGone   = errors.New("server is gone")
+	// ErrNotPartitionOwner is returned by a member asked to run an operation on
+	// a key whose partition it does not own, when the request was already
+	// forwarded once and must not be forwarded again. The operation did not
+	// run, so it is safe to retry once the routing tables agree.
+	ErrNotPartitionOwner = errors.New("not the partition owner")
 )
 
 // DMap implements a single-hop distributed hash table.

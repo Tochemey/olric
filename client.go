@@ -188,6 +188,29 @@ type DMap interface {
 	// previous value.
 	GetPut(ctx context.Context, key string, value any) (*GetResponse, error)
 
+	// CompareAndSwap atomically sets the key to value only when the key holds
+	// expected, the raw value bytes of a previous read (see GetResponse.RawValue).
+	// A nil expected requires the key to be absent; a non-nil empty slice
+	// requires the key to hold an empty value.
+	//
+	// It returns true and a nil GetResponse when the value was written. On a
+	// mismatch it returns false and the value the key holds, or a nil
+	// GetResponse when the key is absent, so the caller can retry without
+	// another Get. The EX, PX, EXAT and PXAT options apply as they do for Put;
+	// NX and XX are ignored.
+	//
+	// Unlike GetPut and Incr, CompareAndSwap is serialized across the cluster
+	// while the members agree on the key's partition owner: the comparison and
+	// the write always run on the member each one takes for that owner,
+	// whichever member receives the call. While ownership moves, two members
+	// may each take themselves for the owner, and a compare-and-swap on each
+	// can then succeed against the same expected value. It returns
+	// ErrNotPartitionOwner when the members disagreed on that owner for the
+	// whole time the call was allowed to take; the operation did not run and
+	// can be retried. Any other error, a timeout included, may follow a write:
+	// read the key before retrying.
+	CompareAndSwap(ctx context.Context, key string, expected []byte, value any, options ...PutOption) (swapped bool, current *GetResponse, err error)
+
 	// IncrByFloat atomically increments the key by delta. The return value is the new value
 	// after being incremented or an error.
 	IncrByFloat(ctx context.Context, key string, delta float64) (float64, error)

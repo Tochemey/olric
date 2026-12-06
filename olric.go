@@ -114,6 +114,12 @@ var (
 	// ErrNotBootstrapped is returned by EmbeddedDMap.Owner before this member
 	// has received a routing table, when no partition has an owner yet.
 	ErrNotBootstrapped = errors.New("member is not bootstrapped yet")
+
+	// ErrNotPartitionOwner is returned by DMap.CompareAndSwap when the members
+	// disagreed on the key's partition owner for the whole time the call was
+	// allowed to take, as they can briefly while a new routing table spreads.
+	// The operation did not run, so it is safe to retry.
+	ErrNotPartitionOwner = errors.New("not the partition owner")
 )
 
 // Olric implements a distributed cache and in-memory key/value data store.
@@ -671,6 +677,8 @@ func convertDMapError(err error) error {
 		return ErrKeyTooLarge
 	case errors.Is(err, dmap.ErrEntryTooLarge):
 		return ErrEntryTooLarge
+	case errors.Is(err, dmap.ErrNotPartitionOwner):
+		return ErrNotPartitionOwner
 	default:
 		return convertClusterError(err)
 	}

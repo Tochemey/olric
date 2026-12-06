@@ -112,6 +112,7 @@ func registerErrors() {
 	protocol.SetError("ENTRYTOOLARGE", ErrEntryTooLarge)
 	protocol.SetError("KEYNOTFOUND", ErrKeyNotFound)
 	protocol.SetError("KEYFOUND", ErrKeyFound)
+	protocol.SetError("NOTPARTITIONOWNER", ErrNotPartitionOwner)
 }
 
 func NewService(e *environment.Environment) (service.Service, error) {
