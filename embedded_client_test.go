@@ -33,6 +33,7 @@ import (
 	"github.com/tochemey/olric/config"
 	"github.com/tochemey/olric/hasher"
 	"github.com/tochemey/olric/internal/cluster/partitions"
+	"github.com/tochemey/olric/internal/dmap"
 	"github.com/tochemey/olric/internal/kvstore/entry"
 	"github.com/tochemey/olric/internal/testutil"
 	"github.com/tochemey/olric/pkg/storage"
@@ -1421,4 +1422,237 @@ func TestEmbeddedDMap_Owner_NotBootstrapped(t *testing.T) {
 	dm := &EmbeddedDMap{client: db.NewEmbeddedClient(), name: "mydmap"}
 	_, err = dm.Owner("mykey")
 	require.ErrorIs(t, err, ErrNotBootstrapped)
+}
+
+// keyOwnedByOther returns a key of dmap whose partition, as db sees it, is
+// owned by another member, so an operation on it from db leaves the member.
+func keyOwnedByOther(t *testing.T, db *Olric, dmap string) string {
+	t.Helper()
+
+	var key string
+	require.Eventually(t, func() bool {
+		for i := 0; i < 1000; i++ {
+			candidate := fmt.Sprintf("mykey-%d", i)
+			hkey := partitions.HKey(db.hashFunc, dmap, candidate)
+			if !db.primary.PartitionByHKey(hkey).Owner().CompareByName(db.rt.This()) {
+				key = candidate
+				return true
+			}
+		}
+
+		return false
+	}, 30*time.Second, 100*time.Millisecond)
+
+	return key
+}
+
+func TestEmbeddedClient_DMap_CompareAndSwap(t *testing.T) {
+	cluster := newTestCluster(t)
+	db := cluster.addMember(t)
+
+	e := db.NewEmbeddedClient()
+	dm, err := e.NewDMap("mydmap")
+	require.NoError(t, err)
+
+	ctx := context.Background()
+
+	swapped, current, err := dm.CompareAndSwap(ctx, "mykey", nil, "v1", PX(time.Hour))
+	require.NoError(t, err)
+	require.True(t, swapped)
+	require.Nil(t, current)
+
+	swapped, current, err = dm.CompareAndSwap(ctx, "mykey", nil, "v2")
+	require.NoError(t, err)
+	require.False(t, swapped)
+	require.NotNil(t, current)
+
+	value, err := current.String()
+	require.NoError(t, err)
+	require.Equal(t, "v1", value)
+
+	gr, err := dm.Get(ctx, "mykey")
+	require.NoError(t, err)
+	require.NotZero(t, gr.TTL())
+
+	swapped, current, err = dm.CompareAndSwap(ctx, "mykey", gr.RawValue(), "v2")
+	require.NoError(t, err)
+	require.True(t, swapped)
+	require.Nil(t, current)
+
+	gr, err = dm.Get(ctx, "mykey")
+	require.NoError(t, err)
+
+	value, err = gr.String()
+	require.NoError(t, err)
+	require.Equal(t, "v2", value)
+
+	_, _, err = dm.CompareAndSwap(ctx, "mykey", nil, struct{}{})
+	require.Error(t, err)
+}
+
+func TestConvertDMapError_NotPartitionOwner(t *testing.T) {
+	require.ErrorIs(t, convertDMapError(dmap.ErrNotPartitionOwner), ErrNotPartitionOwner)
+}
+
+// TestEmbeddedClient_DMap_Get_ValueIsACopy guards that a read on the owner
+// hands out its own copy of the value: a raw value kept to pass back to
+// CompareAndSwap, or bytes a caller changes, must not share memory with the
+// storage, which later writes and compaction reuse.
+func TestEmbeddedClient_DMap_Get_ValueIsACopy(t *testing.T) {
+	cluster := newTestCluster(t)
+	db := cluster.addMember(t)
+
+	e := db.NewEmbeddedClient()
+	dm, err := e.NewDMap("mydmap")
+	require.NoError(t, err)
+
+	ctx := context.Background()
+	require.NoError(t, dm.Put(ctx, "mykey", []byte("value")))
+
+	gr, err := dm.Get(ctx, "mykey")
+	require.NoError(t, err)
+	gr.RawValue()[0] = 'X'
+
+	gr, err = dm.Get(ctx, "mykey")
+	require.NoError(t, err)
+	b, err := gr.Byte()
+	require.NoError(t, err)
+	b[1] = 'Y'
+
+	gr, err = dm.Get(ctx, "mykey")
+	require.NoError(t, err)
+	require.Equal(t, []byte("value"), gr.RawValue())
+}
+
+func TestEmbeddedClient_DMap_CompareAndSwap_EmptyValue(t *testing.T) {
+	cluster := newTestCluster(t)
+	db := cluster.addMember(t)
+
+	e := db.NewEmbeddedClient()
+	dm, err := e.NewDMap("mydmap")
+	require.NoError(t, err)
+
+	ctx := context.Background()
+	require.NoError(t, dm.Put(ctx, "mykey", ""))
+
+	gr, err := dm.Get(ctx, "mykey")
+	require.NoError(t, err)
+
+	// The raw value of an empty string has no bytes, and passing it back must
+	// still compare against the value rather than ask for an absent key.
+	swapped, _, err := dm.CompareAndSwap(ctx, "mykey", gr.RawValue(), "v1")
+	require.NoError(t, err)
+	require.True(t, swapped)
+
+	gr, err = dm.Get(ctx, "mykey")
+	require.NoError(t, err)
+
+	value, err := gr.String()
+	require.NoError(t, err)
+	require.Equal(t, "v1", value)
+}
+
+func TestEmbeddedClient_DMap_CompareAndSwap_CrossNode(t *testing.T) {
+	cluster := newTestCluster(t)
+	db1 := cluster.addMember(t)
+	db2 := cluster.addMember(t)
+	waitForClusterSize(t, []*Olric{db1, db2}, 2)
+
+	dm1, err := db1.NewEmbeddedClient().NewDMap("mydmap")
+	require.NoError(t, err)
+	dm2, err := db2.NewEmbeddedClient().NewDMap("mydmap")
+	require.NoError(t, err)
+
+	ctx := context.Background()
+	key := keyOwnedByOther(t, db1, "mydmap")
+
+	swapped, _, err := dm1.CompareAndSwap(ctx, key, nil, "from-db1")
+	require.NoError(t, err)
+	require.True(t, swapped)
+
+	gr, err := dm2.Get(ctx, key)
+	require.NoError(t, err)
+
+	value, err := gr.String()
+	require.NoError(t, err)
+	require.Equal(t, "from-db1", value)
+
+	// db1 does not own the key, so the owner answers the mismatch and the
+	// current value travels back over the wire.
+	swapped, current, err := dm1.CompareAndSwap(ctx, key, nil, "from-db1-again")
+	require.NoError(t, err)
+	require.False(t, swapped)
+	require.NotNil(t, current)
+
+	value, err = current.String()
+	require.NoError(t, err)
+	require.Equal(t, "from-db1", value)
+
+	swapped, _, err = dm2.CompareAndSwap(ctx, key, gr.RawValue(), "from-db2")
+	require.NoError(t, err)
+	require.True(t, swapped)
+
+	gr, err = dm1.Get(ctx, key)
+	require.NoError(t, err)
+
+	value, err = gr.String()
+	require.NoError(t, err)
+	require.Equal(t, "from-db2", value)
+}
+
+func TestEmbeddedClient_DMap_CompareAndSwap_ConcurrentTwoNodes(t *testing.T) {
+	cluster := newTestCluster(t)
+	db1 := cluster.addMember(t)
+	db2 := cluster.addMember(t)
+	waitForClusterSize(t, []*Olric{db1, db2}, 2)
+
+	dm1, err := db1.NewEmbeddedClient().NewDMap("mydmap")
+	require.NoError(t, err)
+	dm2, err := db2.NewEmbeddedClient().NewDMap("mydmap")
+	require.NoError(t, err)
+
+	ctx := context.Background()
+	key := keyOwnedByOther(t, db1, "mydmap")
+	require.NoError(t, dm1.Put(ctx, key, 0))
+
+	const increments = 50
+
+	increment := func(dm DMap) error {
+		for i := 0; i < increments; i++ {
+			for {
+				gr, err := dm.Get(ctx, key)
+				if err != nil {
+					return err
+				}
+
+				counter, err := gr.Int()
+				if err != nil {
+					return err
+				}
+
+				swapped, _, err := dm.CompareAndSwap(ctx, key, gr.RawValue(), counter+1)
+				if err != nil {
+					return err
+				}
+
+				if swapped {
+					break
+				}
+			}
+		}
+
+		return nil
+	}
+
+	var errGr errgroup.Group
+	errGr.Go(func() error { return increment(dm1) })
+	errGr.Go(func() error { return increment(dm2) })
+	require.NoError(t, errGr.Wait())
+
+	gr, err := dm1.Get(ctx, key)
+	require.NoError(t, err)
+
+	counter, err := gr.Int()
+	require.NoError(t, err)
+	require.Equal(t, 2*increments, counter)
 }

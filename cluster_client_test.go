@@ -38,7 +38,9 @@ import (
 	"github.com/tochemey/olric/config"
 	"github.com/tochemey/olric/hasher"
 	"github.com/tochemey/olric/internal/cluster/partitions"
+	"github.com/tochemey/olric/internal/dmap"
 	"github.com/tochemey/olric/internal/kvstore/entry"
+	"github.com/tochemey/olric/internal/protocol"
 	"github.com/tochemey/olric/internal/server"
 	"github.com/tochemey/olric/internal/testutil"
 	"github.com/tochemey/olric/pkg/flog"
@@ -370,6 +372,125 @@ func TestClusterClient_GetPut(t *testing.T) {
 	value, err := gr.String()
 	require.NoError(t, err)
 	require.Equal(t, "myvalue", value)
+}
+
+func TestClusterClient_CompareAndSwap(t *testing.T) {
+	cluster := newTestCluster(t)
+	db := cluster.addMember(t)
+
+	ctx := context.Background()
+	c, err := NewClusterClient([]string{db.name})
+	require.NoError(t, err)
+	defer func() {
+		require.NoError(t, c.Close(ctx))
+	}()
+
+	dm, err := c.NewDMap("mydmap")
+	require.NoError(t, err)
+
+	swapped, current, err := dm.CompareAndSwap(ctx, "mykey", []byte("absent"), "v1")
+	require.NoError(t, err)
+	require.False(t, swapped)
+	require.Nil(t, current)
+
+	swapped, current, err = dm.CompareAndSwap(ctx, "mykey", nil, "v1", EX(time.Hour))
+	require.NoError(t, err)
+	require.True(t, swapped)
+	require.Nil(t, current)
+
+	gr, err := dm.Get(ctx, "mykey")
+	require.NoError(t, err)
+	require.NotZero(t, gr.TTL())
+
+	swapped, current, err = dm.CompareAndSwap(ctx, "mykey", nil, "v2")
+	require.NoError(t, err)
+	require.False(t, swapped)
+	require.NotNil(t, current)
+
+	value, err := current.String()
+	require.NoError(t, err)
+	require.Equal(t, "v1", value)
+
+	swapped, _, err = dm.CompareAndSwap(ctx, "mykey", gr.RawValue(), "v2")
+	require.NoError(t, err)
+	require.True(t, swapped)
+
+	gr, err = dm.Get(ctx, "mykey")
+	require.NoError(t, err)
+
+	value, err = gr.String()
+	require.NoError(t, err)
+	require.Equal(t, "v2", value)
+
+	_, _, err = dm.CompareAndSwap(ctx, "mykey", nil, struct{}{})
+	require.Error(t, err)
+}
+
+func TestClusterClient_CompareAndSwap_EmptyValue(t *testing.T) {
+	cluster := newTestCluster(t)
+	db := cluster.addMember(t)
+
+	ctx := context.Background()
+	c, err := NewClusterClient([]string{db.name})
+	require.NoError(t, err)
+	defer func() {
+		require.NoError(t, c.Close(ctx))
+	}()
+
+	dm, err := c.NewDMap("mydmap")
+	require.NoError(t, err)
+	require.NoError(t, dm.Put(ctx, "mykey", ""))
+
+	gr, err := dm.Get(ctx, "mykey")
+	require.NoError(t, err)
+
+	// The empty raw value travels as an empty EXPECTED argument, which the
+	// member must compare rather than read as a request for an absent key.
+	swapped, current, err := dm.CompareAndSwap(ctx, "mykey", gr.RawValue(), "v1")
+	require.NoError(t, err)
+	require.True(t, swapped)
+	require.Nil(t, current)
+
+	gr, err = dm.Get(ctx, "mykey")
+	require.NoError(t, err)
+	value, err := gr.String()
+	require.NoError(t, err)
+	require.Equal(t, "v1", value)
+}
+
+func TestProcessProtocolError_NotPartitionOwner(t *testing.T) {
+	// The member registers the wire prefix of the dmap errors.
+	cluster := newTestCluster(t)
+	cluster.addMember(t)
+
+	err := processProtocolError(errors.New("NOTPARTITIONOWNER not the partition owner"))
+	require.ErrorIs(t, err, ErrNotPartitionOwner)
+}
+
+func TestClusterDMap_writeCompareAndSwapCommand(t *testing.T) {
+	testCases := map[string]struct {
+		option   PutOption
+		expected *protocol.CompareAndSwap
+	}{
+		"EX":   {option: EX(10 * time.Second), expected: &protocol.CompareAndSwap{EX: 10}},
+		"PX":   {option: PX(100 * time.Millisecond), expected: &protocol.CompareAndSwap{PX: 100}},
+		"EXAT": {option: EXAT(1700000000 * time.Second), expected: &protocol.CompareAndSwap{EXAT: 1700000000}},
+		"PXAT": {option: PXAT(1700000000000 * time.Millisecond), expected: &protocol.CompareAndSwap{PXAT: 1700000000000}},
+	}
+
+	for name, tc := range testCases {
+		t.Run(name, func(t *testing.T) {
+			var pc dmap.PutConfig
+			tc.option(&pc)
+
+			tc.expected.DMap = "mydmap"
+			tc.expected.Key = "mykey"
+			tc.expected.Expected = []byte("old")
+			tc.expected.Value = []byte("new")
+			dm := &ClusterDMap{name: "mydmap"}
+			require.Equal(t, tc.expected, dm.writeCompareAndSwapCommand(&pc, "mykey", []byte("old"), []byte("new")))
+		})
+	}
 }
 
 func TestClusterClient_Expire(t *testing.T) {

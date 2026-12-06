@@ -4,6 +4,25 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## Unreleased
+
+### Added
+
+- `DMap.CompareAndSwap(ctx, key, expected, value, options...)` sets a key only when it holds `expected`, the raw value bytes of an earlier read, which the new `GetResponse.RawValue()` returns. A `nil` `expected` requires the key to be absent; a non-nil empty slice requires the key to hold an empty value, which is how `""` and `nil` values are stored, so a read-modify-write loop also works on keys set to an empty value. It returns `true` when it wrote the value, and on a mismatch `false` with the value the key holds, or a `nil` `GetResponse` when the key is absent, so a caller can retry without another `Get`. The `EX`, `PX`, `EXAT` and `PXAT` options apply as they do for `Put`; `NX` and `XX` are ignored. The comparison and the write run on the key's partition owner under the key's atomic lock, wherever the call is made: a member that does not own the key, including one reached by a `ClusterClient` hashing with another hasher, forwards the new `DM.CAS` command to the owner. Concurrent compare-and-swaps of a key are therefore serialized across the cluster while the members agree on the key's owner, which `GetPut` and `Incr` do not guarantee; while ownership moves, two members may each take themselves for the owner, and a compare-and-swap on each can then succeed against the same expected value. A command is forwarded at most once: a member that receives a forwarded command for a key its routing table assigns elsewhere refuses it before comparing or writing, so two members whose tables briefly disagree on the owner cannot pass it back and forth. The forwarding member then retries with a growing wait, from 25ms up to 500ms, until the tables agree, within the request's deadline or, without one, one attempt's worth of the client timeouts; it retries nothing else, since a call that failed otherwise may have written the value. For the same reason the client does not send a `DM.CAS` again after a timeout or a dropped connection, as it does other commands; a command that never left a pooled connection the client found closed is still sent on another one. A call whose members still disagree when that time runs out returns the new `ErrNotPartitionOwner`, and the operation did not run. A `ClusterClient` request's deadline does not travel to the member, which waits by its own client timeouts, so with the default 3s read timeout such a request can time out first; a timed-out `CompareAndSwap` may or may not have written the value, so read the key before retrying it. Ported from [olric-data/olric@ff36828](https://github.com/olric-data/olric/commit/ff3682802655706586f588b25641806d8ab6b6eb), a commit of a third-party fork that is not on upstream `master`. Unlike that commit, an empty `expected` is a comparison rather than a request for an absent key, and the receiving member always routes the operation to the owner.
+
+### Fixed
+
+- A read on a key's owner returned the value as a slice of the storage's own memory. Changing the bytes of `GetResponse.Byte()` changed the stored value, despite `DMap.Get` documenting that the returned value is safe to modify, and a value kept after the read could later show bytes that a write or a compaction put in that memory. The owner now copies the value under the fragment lock, at one allocation per read.
+
+### Changed
+
+- A read on a key's owner no longer takes the fragment's write lock to check the key's idle time when the DMap sets no `MaxIdleDuration`, so the reads of one fragment no longer queue behind one another. Measured on one member: parallel reads of one fragment went from 429ns to 287ns, and a single read from 370ns to 345ns.
+
+### Upgrade notes
+
+- `CompareAndSwap` is a new method of the `DMap` interface, so a type outside this module that implements `DMap` must add it.
+- Members of the previous version do not know `DM.CAS`. During a rolling upgrade, a `CompareAndSwap` whose key an older member owns fails with an unknown command error until that member is upgraded.
+
 ## v0.3.23 - 2026-10-12
 
 ### Added

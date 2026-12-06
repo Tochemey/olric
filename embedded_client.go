@@ -204,6 +204,26 @@ func (dm *EmbeddedDMap) GetPut(ctx context.Context, key string, value interface{
 	}, nil
 }
 
+// CompareAndSwap atomically sets the key to value only when the key holds
+// expected. See DMap.CompareAndSwap for the details.
+func (x *EmbeddedDMap) CompareAndSwap(ctx context.Context, key string, expected []byte, value any, options ...PutOption) (bool, *GetResponse, error) {
+	var pc dmap.PutConfig
+	for _, opt := range options {
+		opt(&pc)
+	}
+
+	swapped, current, err := x.dm.CompareAndSwap(ctx, key, expected, value, &pc)
+	if err != nil {
+		return false, nil, convertDMapError(err)
+	}
+
+	if current == nil {
+		return swapped, nil, nil
+	}
+
+	return swapped, &GetResponse{entry: current}, nil
+}
+
 // Decr atomically decrements the key by delta. The return value is the new value
 // after being decremented or an error.
 func (dm *EmbeddedDMap) Decr(ctx context.Context, key string, delta int) (int, error) {

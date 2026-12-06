@@ -29,6 +29,13 @@ are not specific to the changes described here.
 * **Meta-information can be passed to a cluster member.**
 * **TLS support.**
 * **`Get` responses include the partition ID.**
+* **Cluster-wide compare-and-swap (`DMap.CompareAndSwap`).** Sets a key only when it holds the raw value bytes of an
+  earlier read (`GetResponse.RawValue()`), or only when it is absent if the expected value is `nil`. The comparison and
+  the write run on the key's partition owner under the key's atomic lock, wherever the call is made, so concurrent
+  compare-and-swaps of a key are serialized across the cluster while the members agree on the key's owner; while
+  ownership moves, two members may each take themselves for it. A mismatch returns the value the key holds, so a caller
+  can retry without another read. An empty expected value matches a key set to an empty value instead of standing for
+  an absent key, so a read-modify-write loop also works on such keys.
 * **Proactive sync on join (`EnableProactiveSyncOnJoin`).** An opt-in flag (default `false`). When a node joins,
   existing primary owners push data to the new backup owners right away instead of waiting for the next balancer tick.
   The flag does nothing else, and it does not change memberlist probe or gossip timing. Tune `MemberlistConfig` directly
@@ -131,6 +138,9 @@ failure-detection and tuning guidance — is in
   Before, every departure held the node-left epoch for the whole `InitialSyncEmptyPartitionTimeout`.
 * **Fragments delivered during a table install are not waited for again.** The sync state records the marks received
   between the install's scan of empty partitions and its reconcile, and the reconcile skips them.
+* **Reads on the owner hand out a copy of the value.** The storage returned a slice of its own memory, so changing the
+  bytes of `GetResponse.Byte()` changed the stored value, and a value kept after the read could later show bytes that a
+  write or a compaction put there. The owner copies the value under the fragment lock.
 
 ## Client and Connection Fixes
 
@@ -208,6 +218,9 @@ failure-detection and tuning guidance — is in
   that is between its replication and its store, and the janitor leaves a fragment alone while such a write is in
   flight. A read of a fragment under sync-replicated write load went from 603µs to 94µs, parallel replicated writes to
   one fragment from 138µs to 49µs.
+* **Reads skip the fragment lock when no idle limit is set.** Every read on a key's owner asked whether the key had been
+  idle too long, and took the fragment's write lock to do it even when the DMap sets no `MaxIdleDuration`, so the reads
+  of a fragment queued behind one another. Parallel reads of one fragment went from 429ns to 287ns.
 * **The balancer acks in the invocation that finished moving.** A cycle that moved data is followed by another one
   right away, up to three per invocation, instead of waiting for the next `TriggerBalancerInterval`.
 
