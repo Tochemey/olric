@@ -15,7 +15,7 @@ require (
 	github.com/stretchr/testify v1.12.1
 	github.com/tidwall/btree/v2 v2.0.0
 	github.com/tidwall/match v1.2.0
-	github.com/tidwall/redcon v1.6.4
+	github.com/tidwall/redcon v1.6.5
 	github.com/vmihailenco/msgpack/v5 v5.4.1
 	golang.org/x/sync v0.25.0
 )
