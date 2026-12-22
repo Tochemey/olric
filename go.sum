@@ -60,6 +60,8 @@ github.com/tidwall/btree/v2 v2.0.0 h1:OLfPRrwebFCBeqeMNZnOmY3RDf3ZcX6mQrWXiOEunf
 github.com/tidwall/btree/v2 v2.0.0/go.mod h1:9TpZnRbf1e8O5R0TuuSl8GXpPWDPwZACIXIJZfEr4M0=
 github.com/tidwall/match v1.2.0 h1:0pt8FlkOwjN2fPt4bIl4BoNxb98gGHN2ObFEDkrfZnM=
 github.com/tidwall/match v1.2.0/go.mod h1:eRSPERbgtNPcGhD8UCthc6PmLEQXEWd3PRB5JTxsfmM=
+github.com/tidwall/match v1.2.2 h1:/Di2ayzKfDZxY4yceoenMLEpBlWiA+8Rl1ExGGvthU0=
+github.com/tidwall/match v1.2.2/go.mod h1:eRSPERbgtNPcGhD8UCthc6PmLEQXEWd3PRB5JTxsfmM=
 github.com/tidwall/redcon v1.6.4 h1:e1xUcbfVZukGrWJo7jAXN+saw6UnPYrCZYVGXaoafXw=
 github.com/tidwall/redcon v1.6.4/go.mod h1:rKGKSGkNdBKCjAjC2jDwvCnT+NYCpNqy0aGq4YKJSKQ=
 github.com/tidwall/redcon v1.6.5 h1:05N8n7Yj0vB2x83sBZjITir2vuCKjxf9W1p5bk0Wgcs=
