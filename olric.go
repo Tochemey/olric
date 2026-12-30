@@ -589,7 +589,13 @@ func (db *Olric) closeEmbeddedClusterClient() error {
 	return cc.Close(context.Background())
 }
 
-// Shutdown stops background servers and leaves the cluster.
+// Shutdown refuses new commands with ErrServerGone, waits for the running ones to
+// reply, then stops the background services, leaves the cluster and closes the
+// connections. Calls waiting for a lock return ErrServerGone instead of being
+// waited for. ctx bounds the waits: once it is done, the commands still running are
+// cut off and Shutdown returns the error of ctx.
+//
+// Calls made through an EmbeddedClient of this member are not waited for.
 func (db *Olric) Shutdown(ctx context.Context) error {
 	select {
 	case <-db.ctx.Done():
@@ -607,6 +613,15 @@ func (db *Olric) Shutdown(ctx context.Context) error {
 	// stopping it now means it never dials a dead socket.
 	if err := db.closeEmbeddedClusterClient(); err != nil {
 		db.log.V(2).Printf("[ERROR] Failed to shutdown the embedded cluster client: %v", err)
+		latestError = err
+	}
+
+	// The commands are drained while the services they run on are up, and before
+	// leaving the cluster: once the member has left, its partitions get new owners,
+	// and a lock could be granted by both the new owner and this member.
+	db.dmap.CancelLockWaits()
+	if err := db.server.Drain(ctx); err != nil {
+		db.log.V(2).Printf("[ERROR] Failed to wait for the running commands: %v", err)
 		latestError = err
 	}
 

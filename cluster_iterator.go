@@ -21,6 +21,7 @@ import (
 	"context"
 	"errors"
 	"net"
+	"slices"
 	"sync"
 	"time"
 
@@ -36,17 +37,28 @@ type currentCursor struct {
 	replica uint64
 }
 
+// incompletePartition is a partition that was scanned without the copy of a
+// skipped owner: the route it was scanned with and the keys found.
+type incompletePartition struct {
+	partID uint64
+	route  Route
+	keys   map[string]struct{}
+}
+
 // ClusterIterator implements distributed query on DMaps.
 type ClusterIterator struct {
 	mtx             sync.Mutex // protects pos and page
 	routingTableMtx sync.Mutex // protects routingTable and partitionCount
 
-	logger         *flog.Logger
-	dm             *ClusterDMap
-	clusterClient  *ClusterClient
-	pos            int
-	page           []string
+	logger        *flog.Logger
+	dm            *ClusterDMap
+	clusterClient *ClusterClient
+	pos           int
+	page          []string
+	// route holds the owners of the current partition still to be scanned, and
+	// loadedRoute the route as the routing table had it.
 	route          *Route
+	loadedRoute    Route
 	partitionKeys  map[string]struct{}
 	cursors        map[uint64]map[string]*currentCursor
 	partID         uint64 // current partition id
@@ -59,9 +71,17 @@ type ClusterIterator struct {
 	// again for every partition they own; their keys are read from the other
 	// copies of each partition.
 	unreachable map[string]struct{}
-	wg          sync.WaitGroup
-	ctx         context.Context
-	cancel      context.CancelFunc
+	// scanned counts the partitions scanned once.
+	scanned uint64
+	// ownerSkipped is set when an owner of the current partition was skipped.
+	// Such partitions are collected in incomplete, and moved to stale to be
+	// checked, see nextStalePartition.
+	ownerSkipped bool
+	incomplete   []incompletePartition
+	stale        []incompletePartition
+	wg           sync.WaitGroup
+	ctx          context.Context
+	cancel       context.CancelFunc
 }
 
 // loadRoute loads the current partition's route from the routing table. It
@@ -77,9 +97,14 @@ func (i *ClusterIterator) loadRoute() bool {
 		i.logger.V(2).Printf("[ERROR] PartID: %d could not be found in the routing table", i.partID)
 		return false
 	}
-	// Make an explicit copy to avoid pointer aliasing issues
-	routeCopy := route
-	i.route = &routeCopy
+	// The slices are copied as well: scanned owners are removed from them.
+	i.route = &Route{
+		PrimaryOwners: slices.Clone(route.PrimaryOwners),
+		ReplicaOwners: slices.Clone(route.ReplicaOwners),
+	}
+
+	i.loadedRoute = route
+	i.ownerSkipped = false
 	return true
 }
 
@@ -131,22 +156,14 @@ func (i *ClusterIterator) updateIterator(keys []string, cursor uint64, owner str
 	i.updateCursor(owner, cursor)
 }
 
-func (i *ClusterIterator) getOwners() []string {
-	i.routingTableMtx.Lock()
-	defer i.routingTableMtx.Unlock()
+// getOwners returns the owners of the current partition that are still to be
+// scanned, of the kind the scan is at.
+func (x *ClusterIterator) getOwners() []string {
+	if x.config.Replica {
+		return x.route.ReplicaOwners
+	}
 
-	var raw []string
-	if i.config.Replica {
-		raw = i.routingTable[i.partID].ReplicaOwners
-	} else {
-		raw = i.routingTable[i.partID].PrimaryOwners
-	}
-	var owners []string
-	// Make a safe copy of the raw.
-	for _, owner := range raw {
-		owners = append(owners, owner)
-	}
-	return owners
+	return x.route.PrimaryOwners
 }
 
 func (i *ClusterIterator) removeScannedOwner(idx int) {
@@ -161,55 +178,136 @@ func (i *ClusterIterator) removeScannedOwner(idx int) {
 	}
 }
 
-// scanOnOwners runs one scan step of the current partition on every owner the
-// routing table lists for it. An owner that cannot be reached is dropped from
-// the route and skipped for the rest of the scan, so one dead member does not
-// end the whole scan; any other error is returned.
+// scanOnOwners runs one scan step of the current partition on the first owner of
+// the route, which leaves the route once its copy is scanned. An owner that
+// cannot be reached is skipped for the rest of the scan, so one dead member does
+// not end the whole scan; any other error is returned.
 func (x *ClusterIterator) scanOnOwners() error {
 	owners := x.getOwners()
+	if len(owners) == 0 {
+		return nil
+	}
 
-	for idx, owner := range owners {
-		if x.isUnreachable(owner) {
-			x.removeScannedOwner(idx)
-			continue
-		}
+	owner := owners[0]
+	if x.isUnreachable(owner) {
+		x.skipOwner()
+		return nil
+	}
 
-		cursor := x.loadCursor(owner)
+	// Build a scan command here
+	s := protocol.NewScan(x.partID, x.dm.Name(), x.loadCursor(owner))
+	if x.config.HasCount {
+		s.SetCount(x.config.Count)
+	}
+	if x.config.HasMatch {
+		s.SetMatch(x.config.Match)
+	}
+	if x.config.Replica {
+		s.SetReplica()
+	}
 
-		// Build a scan command here
-		s := protocol.NewScan(x.partID, x.dm.Name(), cursor)
-		if x.config.HasCount {
-			s.SetCount(x.config.Count)
-		}
-		if x.config.HasMatch {
-			s.SetMatch(x.config.Match)
-		}
-		if x.config.Replica {
-			s.SetReplica()
-		}
-
-		scanCmd := s.Command(x.ctx)
-		// Fetch a Redis client for the given owner.
-		rc := x.clusterClient.client.Get(owner)
-		err := rc.Process(x.ctx, scanCmd)
-		if err != nil {
-			if !x.markUnreachable(owner, err) {
-				return err
-			}
-			x.removeScannedOwner(idx)
-			continue
-		}
-
-		keys, newCursor, err := scanCmd.Result()
-		if err != nil {
+	scanCmd := s.Command(x.ctx)
+	// Fetch a Redis client for the given owner.
+	rc := x.clusterClient.client.Get(owner)
+	err := rc.Process(x.ctx, scanCmd)
+	if err != nil {
+		if !x.markUnreachable(owner, err) {
 			return err
 		}
-		x.updateIterator(keys, newCursor, owner)
-		if newCursor == 0 {
-			x.removeScannedOwner(idx)
+
+		x.skipOwner()
+		return nil
+	}
+
+	keys, newCursor, err := scanCmd.Result()
+	if err != nil {
+		return err
+	}
+
+	x.updateIterator(keys, newCursor, owner)
+	if newCursor == 0 {
+		x.removeScannedOwner(0)
+	}
+
+	return nil
+}
+
+// skipOwner drops the first owner of the route without scanning its copy.
+func (x *ClusterIterator) skipOwner() {
+	x.ownerSkipped = true
+	x.removeScannedOwner(0)
+}
+
+// nextPartition moves on to the next partition to scan. It reports false when
+// there is none left.
+func (x *ClusterIterator) nextPartition() bool {
+	if x.ownerSkipped {
+		x.incomplete = append(x.incomplete, incompletePartition{
+			partID: x.partID,
+			route:  x.loadedRoute,
+			keys:   x.partitionKeys,
+		})
+		x.ownerSkipped = false
+	}
+
+	x.routingTableMtx.Lock()
+	partitionCount := x.partitionCount
+	x.routingTableMtx.Unlock()
+
+	if x.scanned < partitionCount {
+		x.scanned++
+	}
+
+	if x.scanned < partitionCount {
+		x.partID = x.scanned
+		return x.reset()
+	}
+
+	return x.nextStalePartition()
+}
+
+// nextStalePartition moves on to the next partition that must be scanned again,
+// once every partition has been scanned: an owner of it was skipped and it has
+// another route by now, so the copy that replaces the skipped one may have moved
+// before it was read, for instance from the backup to the primary partition of
+// the same member. The coordinator updates its own table before it sends it to
+// the others, so an unchanged route means that no copy had moved. One fetch of
+// the table serves all the partitions, since it can be slow while a member is
+// unreachable.
+func (x *ClusterIterator) nextStalePartition() bool {
+	for {
+		if len(x.stale) == 0 {
+			if len(x.incomplete) == 0 {
+				// Nothing is left to scan, also for a later call.
+				x.route = &Route{}
+				return false
+			}
+
+			if err := x.fetchRoutingTable(); err != nil {
+				x.logger.V(2).Printf("[ERROR] Failed to check the partitions scanned without one of their owners: %s", err)
+				return false
+			}
+
+			x.stale, x.incomplete = x.incomplete, nil
+		}
+
+		partition := x.stale[0]
+		x.stale = x.stale[1:]
+		x.partID = partition.partID
+
+		if !x.reset() {
+			return false
+		}
+
+		sameRoute := slices.Equal(partition.route.PrimaryOwners, x.loadedRoute.PrimaryOwners) &&
+			slices.Equal(partition.route.ReplicaOwners, x.loadedRoute.ReplicaOwners)
+		if !sameRoute {
+			// The keys already returned are not returned again.
+			x.partitionKeys = partition.keys
+			delete(x.cursors, x.partID)
+			return true
 		}
 	}
-	return nil
 }
 
 // isUnreachable reports whether a scan command could not reach owner earlier
@@ -220,8 +318,9 @@ func (x *ClusterIterator) isUnreachable(owner string) bool {
 }
 
 // markUnreachable records owner as unreachable for the rest of this scan when
-// err shows that the scan command never reached it: the dial failed, or the
-// owner's connection pool was closed because it left the cluster. Such an
+// err shows that the scan command never ran on it: the dial failed, the
+// owner's connection pool was closed because it left the cluster, or the owner
+// refused the command because it is shutting down. Such an
 // owner may have died before memberlist confirmed its departure; its keys are
 // still read from the other copies of each partition. It reports false, and
 // records nothing, for any other error or once the scan's context is done.
@@ -232,7 +331,8 @@ func (x *ClusterIterator) markUnreachable(owner string, err error) bool {
 
 	var opErr *net.OpError
 	dialFailed := errors.As(err, &opErr) && opErr.Op == "dial"
-	if !dialFailed && !errors.Is(err, redis.ErrClosed) {
+	refused := errors.Is(protocol.ConvertError(err), protocol.ErrServerGone)
+	if !dialFailed && !refused && !errors.Is(err, redis.ErrClosed) {
 		return false
 	}
 
@@ -248,14 +348,14 @@ func (i *ClusterIterator) resetPage() {
 	i.pos = 0
 }
 
-func (i *ClusterIterator) fetchData() error {
-	i.config.Replica = false
-	if err := i.scanner(); err != nil {
-		return err
-	}
-
-	i.config.Replica = true
-	return i.scanner()
+// fetchData runs one scan step on one copy of the current partition. The copies
+// are read one after the other, in the direction the balancer moves them: the
+// replicas before the primaries, since a backup is promoted to primary, and the
+// previous owners before the current one. A key that moves during the scan is
+// then found in one place or the other.
+func (x *ClusterIterator) fetchData() error {
+	x.config.Replica = len(x.route.ReplicaOwners) > 0
+	return x.scanner()
 }
 
 func (i *ClusterIterator) reset() bool {
@@ -291,18 +391,10 @@ func (i *ClusterIterator) next() bool {
 	}
 
 	if len(i.page) == 0 && len(i.route.PrimaryOwners) == 0 && len(i.route.ReplicaOwners) == 0 {
-		i.partID++
-		// Protect partitionCount read
-		i.routingTableMtx.Lock()
-		partitionCount := i.partitionCount
-		i.routingTableMtx.Unlock()
-		if i.partID >= partitionCount {
+		if !i.nextPartition() {
 			return false
 		}
 
-		if !i.reset() {
-			return false
-		}
 		return i.next()
 	}
 	i.pos = 1

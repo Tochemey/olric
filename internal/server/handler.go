@@ -36,6 +36,7 @@ var preconditionExempt = map[string]struct{}{
 
 type ServeMuxWrapper struct {
 	mux     *ServeMux
+	gate    *commandGate
 	precond func(conn redcon.Conn, cmd redcon.Command) bool
 }
 
@@ -48,6 +49,21 @@ type HandlerFunc func(conn redcon.Conn, cmd redcon.Command)
 type Handler struct {
 	handler func(conn redcon.Conn, cmd redcon.Command)
 	precond func(conn redcon.Conn, cmd redcon.Command) bool
+	gate    *commandGate
+	// whileDraining is set for the commands in servedWhileDraining.
+	whileDraining bool
+}
+
+// serve runs the handler if the server still accepts the command, and replies
+// with ErrServerGone otherwise. It comes after the precondition, so a member that
+// is not operable replies with the reason for that, also while it shuts down.
+func (x Handler) serve(conn redcon.Conn, cmd redcon.Command) {
+	if !x.gate.admit(conn, x.whileDraining || isLocalDestroy(cmd)) {
+		protocol.WriteError(conn, protocol.ErrServerGone)
+		return
+	}
+
+	x.handler(conn, cmd)
 }
 
 // ServeRESP calls f(w, r)
@@ -56,7 +72,7 @@ func (h Handler) ServeRESP(conn redcon.Conn, cmd redcon.Command) {
 
 	if len(cmd.Args) == 0 {
 		// A client may form a bad message, prevent panicking.
-		h.handler(conn, cmd)
+		h.serve(conn, cmd)
 		return
 	}
 	command := util.BytesToString(cmd.Args[0])
@@ -69,18 +85,18 @@ func (h Handler) ServeRESP(conn redcon.Conn, cmd redcon.Command) {
 	// cluster events to its local subscribers. None of them touches user
 	// data, so the operability gate has nothing to protect.
 	if _, exempt := preconditionExempt[command]; exempt {
-		h.handler(conn, cmd)
+		h.serve(conn, cmd)
 		return
 	}
 
 	if h.precond == nil {
 		// No precondition
-		h.handler(conn, cmd)
+		h.serve(conn, cmd)
 		return
 	}
 
 	if h.precond(conn, cmd) {
-		h.handler(conn, cmd)
+		h.serve(conn, cmd)
 	}
 }
 
@@ -89,8 +105,12 @@ func (m *ServeMuxWrapper) HandleFunc(command string, handler func(conn redcon.Co
 	if handler == nil {
 		panic("server: nil handler")
 	}
+
+	_, whileDraining := servedWhileDraining[command]
 	m.mux.Handle(command, Handler{
-		handler: handler,
-		precond: m.precond,
+		handler:       handler,
+		precond:       m.precond,
+		gate:          m.gate,
+		whileDraining: whileDraining,
 	})
 }

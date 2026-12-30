@@ -33,6 +33,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/tochemey/olric/config"
+	"github.com/tochemey/olric/internal/protocol"
 	"github.com/tochemey/olric/internal/testutil"
 	"github.com/tochemey/olric/pkg/flog"
 )
@@ -207,6 +208,7 @@ func TestClusterIterator_MarkUnreachable(t *testing.T) {
 		{name: "dial refused", err: dialErr, want: true},
 		{name: "wrapped dial failure", err: fmt.Errorf("scan: %w", dialErr), want: true},
 		{name: "connection pool closed", err: redis.ErrClosed, want: true},
+		{name: "member shutting down", err: errors.New("SERVERGONE server is gone"), want: true},
 		{name: "read failure", err: readErr, want: false},
 		{name: "protocol error", err: errors.New("ERR invalid argument"), want: false},
 	}
@@ -441,4 +443,136 @@ func TestClusterIterator_RouteCopySafety(t *testing.T) {
 	// Verify we got a fresh copy (original count should be restored)
 	require.Equal(t, originalPrimaryCount, len(newRoute.PrimaryOwners),
 		"Route should be a fresh copy, not affected by previous modifications")
+}
+
+// scanAll returns the keys it yields.
+func scanAll(it Iterator) map[string]struct{} {
+	scanned := make(map[string]struct{})
+	for it.Next() {
+		scanned[it.Key()] = struct{}{}
+	}
+
+	return scanned
+}
+
+// scanClients runs test with the DMap of an embedded client of db and with the
+// one of a cluster client.
+func scanClients(t *testing.T, test func(t *testing.T, newDMap func(db *Olric) DMap)) {
+	t.Run("embedded", func(t *testing.T) {
+		test(t, func(db *Olric) DMap {
+			dm, err := db.NewEmbeddedClient().NewDMap("mydmap")
+			require.NoError(t, err)
+			return dm
+		})
+	})
+
+	t.Run("cluster client", func(t *testing.T) {
+		test(t, func(db *Olric) DMap {
+			c, err := NewClusterClient([]string{db.name})
+			require.NoError(t, err)
+			t.Cleanup(func() { _ = c.Close(context.Background()) })
+
+			dm, err := c.NewDMap("mydmap")
+			require.NoError(t, err)
+			return dm
+		})
+	})
+}
+
+// newReplicatedPair starts two members that hold a copy of every partition and
+// stores keyCount keys.
+func newReplicatedPair(t *testing.T, keyCount int) (db1, db2 *Olric, keys map[string]struct{}) {
+	t.Helper()
+
+	newConfig := func() *config.Config {
+		c := testutil.NewConfig()
+		c.ReplicaCount = 2
+		c.TriggerBalancerInterval = time.Millisecond
+		return c
+	}
+
+	cl := newTestCluster(t)
+	db1 = cl.addMemberWithConfig(t, newConfig())
+	db2 = cl.addMemberWithConfig(t, newConfig())
+	waitForPartitionOwners(t, []*Olric{db1, db2}, 1)
+
+	dm, err := db1.NewEmbeddedClient().NewDMap("mydmap")
+	require.NoError(t, err)
+
+	keys = make(map[string]struct{}, keyCount)
+	for i := range keyCount {
+		require.NoError(t, dm.Put(context.Background(), testutil.ToKey(i), i))
+		keys[testutil.ToKey(i)] = struct{}{}
+	}
+
+	return db1, db2, keys
+}
+
+// Regression test: a scan whose routing table predates the departure of a
+// member looked for the keys of that member in the backup copies only, although
+// the survivor had promoted them to primary, and silently missed them.
+func TestScan_FindsPromotedCopiesWithStaleRoutingTable(t *testing.T) {
+	scanClients(t, func(t *testing.T, newDMap func(db *Olric) DMap) {
+		db1, db2, keys := newReplicatedPair(t, 500)
+		ctx := context.Background()
+
+		it, err := newDMap(db1).Scan(ctx)
+		require.NoError(t, err)
+		defer it.Close()
+
+		var ci *ClusterIterator
+		switch x := it.(type) {
+		case *EmbeddedIterator:
+			ci = x.clusterIterator
+		case *ClusterIterator:
+			ci = x
+		}
+
+		stale := ci.routingTable
+
+		require.NoError(t, db2.Shutdown(ctx))
+		require.Eventually(t, func() bool {
+			for partID := range db1.config.PartitionCount {
+				if !db1.primary.PartitionByID(partID).Owner().CompareByID(db1.rt.This()) ||
+					db1.backup.PartitionByID(partID).Length() != 0 {
+					return false
+				}
+			}
+
+			return true
+		}, 30*time.Second, 10*time.Millisecond, "the backup copies were not promoted")
+
+		// The refresh of the iterator may have replaced the table by now.
+		ci.routingTableMtx.Lock()
+		ci.routingTable = stale
+		ci.routingTableMtx.Unlock()
+		require.True(t, ci.loadRoute())
+
+		require.Equal(t, keys, scanAll(it))
+	})
+}
+
+// A member that drains its commands refuses the scan. Its keys are read from
+// the other copies instead of ending the scan early.
+func TestScan_SkipsDrainingMember(t *testing.T) {
+	scanClients(t, func(t *testing.T, newDMap func(db *Olric) DMap) {
+		db1, db2, keys := newReplicatedPair(t, 500)
+		dm := newDMap(db1)
+
+		it, err := dm.Scan(context.Background())
+		require.NoError(t, err)
+		defer it.Close()
+
+		rdb, finish := shutdownWithRunningCommand(t, db2)
+
+		// The scan asks any member for the routing table, this one included. It
+		// is not the coordinator, so it has to ask the coordinator in turn.
+		require.NoError(t, rdb.Do(context.Background(), protocol.Cluster.RoutingTable).Err())
+		require.Equal(t, keys, scanAll(it))
+		require.False(t, it.Next(), "a finished scan started again")
+
+		commandErr, shutdownErr := finish()
+		require.NoError(t, commandErr)
+		require.NoError(t, shutdownErr)
+	})
 }

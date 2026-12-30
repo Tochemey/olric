@@ -204,13 +204,17 @@ func (t *TestCluster) AddMember(e *environment.Environment) service.Service {
 		panic(fmt.Sprintf("failed to start the routing table: %v", err))
 	}
 
+	// Started here and not on a goroutine of its own, so that it happens before
+	// every Shutdown: a service adds to its WaitGroup in Start and waits on it in
+	// Shutdown, which is a data race when nothing orders the two.
+	err = s.Start()
+	if err != nil {
+		panic(fmt.Sprintf("failed to start the service: %v", err))
+	}
+
 	t.errGr.Go(func() error {
 		<-t.ctx.Done()
 		return rt.Shutdown(context.Background())
-	})
-
-	t.errGr.Go(func() error {
-		return s.Start()
 	})
 
 	t.errGr.Go(func() error {

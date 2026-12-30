@@ -91,7 +91,8 @@ func (dm *DMap) Unlock(ctx context.Context, key string, token []byte) error {
 
 // tryLock takes a deadline and env and sets a key-value pair by using
 // Put with NX and PX commands. It tries to acquire the lock 100 times per second
-// if the lock is already acquired. It returns ErrLockNotAcquired if the deadline exceeds.
+// if the lock is already acquired. It returns ErrLockNotAcquired if the deadline exceeds,
+// and ErrServerGone if the member starts to shut down first, see CancelLockWaits.
 func (dm *DMap) tryLock(e *env, deadline time.Duration) error {
 	err := dm.put(e)
 	if err == nil {
@@ -129,8 +130,8 @@ LOOP:
 		case <-ctx.Done():
 			// Deadline exceeded. Quit with an error.
 			return ErrLockNotAcquired
-		case <-dm.s.ctx.Done():
-			return fmt.Errorf("server is gone")
+		case <-dm.s.lockWaitCtx.Done():
+			return ErrServerGone
 		}
 	}
 	return nil

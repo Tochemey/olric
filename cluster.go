@@ -113,9 +113,13 @@ func (db *Olric) clusterRoutingTableCommandHandler(conn redcon.Conn, cmd redcon.
 	}
 
 	// Redirect to the cluster coordinator
-	rtCmd := protocol.NewClusterRoutingTable().Command(db.ctx)
+	//
+	// Shutdown cancels db.ctx first, but this command is served until the member
+	// has left the cluster. The client timeouts bound the call.
+	ctx := context.WithoutCancel(db.ctx)
+	rtCmd := protocol.NewClusterRoutingTable().Command(ctx)
 	rc := db.client.Get(coordinator.String())
-	err = rc.Process(db.ctx, rtCmd)
+	err = rc.Process(ctx, rtCmd)
 	if err != nil {
 		protocol.WriteError(conn, err)
 		return

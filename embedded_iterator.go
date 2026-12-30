@@ -21,7 +21,6 @@ import (
 	"sync"
 
 	"github.com/tochemey/olric/internal/dmap"
-	"github.com/tochemey/olric/internal/protocol"
 )
 
 // EmbeddedIterator implements distributed query on DMaps.
@@ -33,82 +32,45 @@ type EmbeddedIterator struct {
 	clusterIterator *ClusterIterator
 }
 
-// scanOnOwners runs one scan step of the current partition on every owner the
-// routing table lists for it, scanning this member's own data in place. Owners
-// memberlist has confirmed dead are skipped without a dial, and an owner whose
-// death memberlist has not confirmed yet is dropped once a scan command cannot
-// reach it, so one dead member does not end the whole scan; any other error is
-// returned.
+// scanOnOwners runs one scan step of the current partition on the first owner of
+// the route, reading this member's own data in place. An owner memberlist has
+// confirmed dead is skipped without a dial; any other owner is scanned as
+// ClusterIterator.scanOnOwners does.
 func (x *EmbeddedIterator) scanOnOwners() error {
 	owners := x.clusterIterator.getOwners()
+	if len(owners) == 0 {
+		return nil
+	}
 
-	// The embedded member has authoritative, seconds-fresh membership through
-	// memberlist. Build the live set once per pass so a hard-dead owner is
-	// skipped instead of dialed: a deleted pod IP drops packets, so each dial
-	// against it burns the full dial timeout for nothing, and the dead owner's
-	// data is served by the promoted replica anyway. GetMembers reports members
-	// that are confirmed removed from memberlist (not merely suspected), so a
-	// flapping-but-alive member is never skipped mid-scan.
-	live := x.liveMembers()
-
-	for idx, owner := range owners {
+	owner := owners[0]
+	if x.client.db.rt.This().String() == owner {
 		cursor := x.clusterIterator.loadCursor(owner)
-
-		if x.client.db.rt.This().String() == owner {
-			keys, newCursor, err := x.dm.Scan(x.clusterIterator.partID, cursor, x.clusterIterator.config)
-			if err != nil {
-				return err
-			}
-			x.clusterIterator.updateIterator(keys, newCursor, owner)
-			if newCursor == 0 {
-				x.clusterIterator.removeScannedOwner(idx)
-			}
-			continue
-		}
-
-		// Skip owners memberlist has confirmed dead, and owners an earlier scan
-		// command in this scan could not reach. Dropping the owner from the
-		// route lets the scan converge without dialing the corpse again; without
-		// this removal the route would never empty and the iterator would spin.
-		if _, alive := live[owner]; !alive || x.clusterIterator.isUnreachable(owner) {
-			x.clusterIterator.removeScannedOwner(idx)
-			continue
-		}
-
-		// Build a scan command here
-		s := protocol.NewScan(x.clusterIterator.partID, x.clusterIterator.dm.Name(), cursor)
-		if x.clusterIterator.config.HasCount {
-			s.SetCount(x.clusterIterator.config.Count)
-		}
-		if x.clusterIterator.config.HasMatch {
-			s.SetMatch(x.clusterIterator.config.Match)
-		}
-		if x.clusterIterator.config.Replica {
-			s.SetReplica()
-		}
-
-		scanCmd := s.Command(x.clusterIterator.ctx)
-		// Fetch a Redis client for the given owner.
-		rc := x.clusterIterator.clusterClient.client.Get(owner)
-		err := rc.Process(x.clusterIterator.ctx, scanCmd)
-		if err != nil {
-			if !x.clusterIterator.markUnreachable(owner, err) {
-				return err
-			}
-			x.clusterIterator.removeScannedOwner(idx)
-			continue
-		}
-
-		keys, newCursor, err := scanCmd.Result()
+		keys, newCursor, err := x.dm.Scan(x.clusterIterator.partID, cursor, x.clusterIterator.config)
 		if err != nil {
 			return err
 		}
+
 		x.clusterIterator.updateIterator(keys, newCursor, owner)
 		if newCursor == 0 {
-			x.clusterIterator.removeScannedOwner(idx)
+			x.clusterIterator.removeScannedOwner(0)
 		}
+
+		return nil
 	}
-	return nil
+
+	// The embedded member has authoritative, seconds-fresh membership through
+	// memberlist, so a hard-dead owner is skipped instead of dialed: a deleted
+	// pod IP drops packets, so each dial against it burns the full dial timeout
+	// for nothing, and the dead owner's data is served by the promoted replica
+	// anyway. GetMembers reports members that are confirmed removed from
+	// memberlist (not merely suspected), so a flapping-but-alive member is never
+	// skipped mid-scan.
+	if _, alive := x.liveMembers()[owner]; !alive {
+		x.clusterIterator.skipOwner()
+		return nil
+	}
+
+	return x.clusterIterator.scanOnOwners()
 }
 
 // liveMembers returns the set of member addresses memberlist currently reports

@@ -21,10 +21,12 @@ import (
 	"context"
 	"errors"
 	"time"
+
+	"github.com/tochemey/olric/internal/protocol"
 )
 
 var (
-	ErrServerGone   = errors.New("server is gone")
+	ErrServerGone   = protocol.ErrServerGone
 	ErrNotJoinedYet = errors.New("not joined yet")
 	ErrClusterJoin  = errors.New("cannot join the cluster")
 	// ErrOperationTimeout is returned when an operation times out.

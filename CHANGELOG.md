@@ -13,6 +13,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 ### Fixed
 
 - A read on a key's owner returned the value as a slice of the storage's own memory. Changing the bytes of `GetResponse.Byte()` changed the stored value, despite `DMap.Get` documenting that the returned value is safe to modify, and a value kept after the read could later show bytes that a write or a compaction put in that memory. The owner now copies the value under the fragment lock, at one allocation per read.
+- `Olric.Shutdown` closed the connections while commands were still running on them, so their clients got an `EOF` instead of a reply. It now refuses new commands with `ErrServerGone`, waits for the running ones to reply, and only then stops the services, leaves the cluster and closes the connections, all within the context it is given. The drain comes before the leave: a member that had left but still accepted commands would act as an owner next to the new one, and both could grant the same lock. Until it has left, the member keeps serving the replica reads and writes, its part of a `Destroy` run by another member, the routing table exchange and the cluster metadata, so a healthy owner's writes do not fail because its backup is draining; it refuses incoming fragments, which stay with their sender. A call waiting for a lock is cancelled with `ErrServerGone` rather than waited for: it holds nothing yet, and locks already held are untouched. Such a call returned an error that did not match `ErrServerGone` before. Calls made through an `EmbeddedClient` of the member are not waited for.
+
+- `Scan` silently missed keys when it ran right after a member had left. The scan still had the routing table from before the departure, so it skipped the departed owner and looked for its keys in the backup copies, which the surviving member had already promoted to primary. When it has skipped an owner, the scan now fetches the routing table once more at its end and reads the partitions concerned again if their owners changed. It also reads the copies of a partition one after the other, in the direction the balancer moves them, so a key that moves during the scan is found in one place or the other, and it skips a member that is shutting down instead of ending early.
 
 ### Changed
 
@@ -20,6 +23,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Upgrade notes
 
+- A command sent to a member that is shutting down can now fail with `ErrServerGone` where it failed with a connection error. Callers that retry on `ErrConnRefused` should retry on `ErrServerGone` too.
 - `CompareAndSwap` is a new method of the `DMap` interface, so a type outside this module that implements `DMap` must add it.
 - Members of the previous version do not know `DM.CAS`. During a rolling upgrade, a `CompareAndSwap` whose key an older member owns fails with an unknown command error until that member is upgraded.
 
@@ -47,7 +51,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Fixed
 
-- `protocol.ConvertError`, which every remote call runs on the error it gets back, rebuilt any error it did not recognise from the text after its first word, so an error raised on the calling side and never sent over the wire lost its identity. A read forwarded to a partition owner that reached the caller's deadline came back as a bare `deadline exceeded` that `errors.Is(err, context.DeadlineExceeded)` no longer matched; `context.Canceled`, `redis: client is closed` and `redis: nil` were mangled the same way. The conversion exists for wire errors, which the server writes as a prefix followed by the message, and the server only ever writes a registered prefix or the generic `ERR`, so the strip now applies to `ERR` alone and any other error is returned unchanged, message and identity intact. A deadline that expires on the remote member still arrives as text, since RESP carries no error identity. Fixes [#47](https://github.com/Tochemey/olric/issues/47), which mirrors [olric-data/olric#289](https://github.com/olric-data/olric/issues/289); addresses [Tochemey/goakt#1385](https://github.com/Tochemey/goakt/issues/1385).
+- `protocol.ConvertError`, which every remote call runs on the error it gets back, rebuilt any error it did not recognise from the text after its first word, so an error raised on the calling side and never sent over the wire lost its identity. A read forwarded to a partition owner that reached the caller's deadline came back as a bare `deadline exceeded` that `errors.Is(err, context.DeadlineExceeded)` no longer matched; `context.Canceled`, `redis: client is closed` and `redis: nil` were mangled the same way. The conversion exists for wire errors, which the server writes as a prefix followed by the message, and the server only ever writes a registered prefix or the generic `ERR`, so the strip now applies to `ERR` alone and any other error is returned unchanged, message and identity intact. A deadline that expires on the remote member still arrives as text, since RESP carries no error identity. Fixes [#47](https://github.com/Tochemey/olric/issues/47); addresses [Tochemey/goakt#1385](https://github.com/Tochemey/goakt/issues/1385).
 
 ## v0.3.21 - 2026-09-16
 

@@ -210,6 +210,10 @@ failure-detection and tuning guidance — is in
   routing table push or a membership event arriving as a member shut down could call `Add` concurrently with `Wait`.
   Those spawns now go through one guarded helper, and `Shutdown` flips a `closed` flag under the same mutex before
   waiting, so work arriving after shutdown has begun is dropped.
+* **Shutdown drains the running commands.** `Olric.Shutdown` closed connections under running commands, whose clients got
+  an `EOF`. It now refuses new commands with `ErrServerGone`, cancels the calls waiting for a lock, waits for the running
+  commands to reply, and only then stops the services and leaves the cluster. Replica traffic is served until the member
+  has left.
 
 * **Replication runs outside the fragment lock.** Writes and deletes hold the fragment lock only around their storage
   accesses; a striped per-key lock serializes a key's operations across replication, so a key's writes still reach its
