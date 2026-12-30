@@ -76,3 +76,28 @@ func TestTestCluster_ClusterEventPublisher_UnsupportedType(t *testing.T) {
 		cluster.AddMember(e)
 	})
 }
+
+// slowStartService takes a while to start and records it in a plain field.
+type slowStartService struct {
+	stubService
+	started bool
+}
+
+func (x *slowStartService) Start() error {
+	time.Sleep(200 * time.Millisecond)
+	x.started = true
+	return nil
+}
+
+// A service must have started when AddMember returns: a Shutdown that runs
+// next to Start races with it on the WaitGroup of the service.
+func TestTestCluster_AddMember_StartsService(t *testing.T) {
+	s := &slowStartService{}
+	cluster := New(func(*environment.Environment) (service.Service, error) {
+		return s, nil
+	})
+	defer cluster.Shutdown()
+
+	cluster.AddMember(nil)
+	require.True(t, s.started)
+}
