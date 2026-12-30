@@ -23,6 +23,7 @@ import (
 	"time"
 
 	"github.com/tochemey/olric/internal/cluster/partitions"
+	"github.com/tochemey/olric/internal/protocol"
 	"github.com/tochemey/olric/pkg/storage"
 )
 
@@ -32,7 +33,7 @@ var (
 	// ErrKeyNotFound is returned when a key could not be found.
 	ErrKeyNotFound  = errors.New("key not found")
 	ErrDMapNotFound = errors.New("dmap not found")
-	ErrServerGone   = errors.New("server is gone")
+	ErrServerGone   = protocol.ErrServerGone
 	// ErrNotPartitionOwner is returned by a member asked to run an operation on
 	// a key whose partition it does not own, when the request was already
 	// forwarded once and must not be forwarded again. The operation did not

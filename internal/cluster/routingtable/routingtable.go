@@ -159,7 +159,6 @@ type RoutingTable struct {
 func registerErrors() {
 	protocol.SetError("CLUSTERQUORUM", ErrClusterQuorum)
 	protocol.SetError("CLUSTERJOIN", ErrClusterJoin)
-	protocol.SetError("SERVERGONE", ErrServerGone)
 	protocol.SetError("OPERATIONTIMEOUT", ErrOperationTimeout)
 }
 

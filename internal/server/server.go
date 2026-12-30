@@ -23,7 +23,7 @@ import (
 	"errors"
 	"net"
 	"strconv"
-	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/tidwall/redcon"
@@ -67,6 +67,30 @@ type Config struct {
 
 type ConnWrapper struct {
 	net.Conn
+	gate *commandGate
+
+	// drainableBusy and exemptBusy are set while a command of that kind is in
+	// flight on this connection, see commandGate.
+	drainableBusy atomic.Bool
+	exemptBusy    atomic.Bool
+}
+
+// settle ends the commands in flight on the connection: their replies have
+// been written, or never will be.
+func (x *ConnWrapper) settle() {
+	if x.drainableBusy.CompareAndSwap(true, false) {
+		x.gate.drainable.Add(-1)
+	}
+
+	if x.exemptBusy.CompareAndSwap(true, false) {
+		x.gate.exempt.Add(-1)
+	}
+}
+
+// Close closes the connection and ends the commands in flight on it.
+func (x *ConnWrapper) Close() error {
+	x.settle()
+	return x.Conn.Close()
 }
 
 func (cw *ConnWrapper) Write(b []byte) (n int, err error) {
@@ -80,6 +104,10 @@ func (cw *ConnWrapper) Write(b []byte) (n int, err error) {
 }
 
 func (cw *ConnWrapper) Read(b []byte) (n int, err error) {
+	// redcon flushes the replies of the commands it has read before it reads
+	// the next ones.
+	cw.settle()
+
 	nr, err := cw.Conn.Read(b)
 	if err != nil {
 		return 0, err
@@ -92,6 +120,7 @@ func (cw *ConnWrapper) Read(b []byte) (n int, err error) {
 type ListenerWrapper struct {
 	net.Listener
 	keepAlivePeriod time.Duration
+	gate            *commandGate
 }
 
 func (lw *ListenerWrapper) Accept() (net.Conn, error) {
@@ -109,7 +138,7 @@ func (lw *ListenerWrapper) Accept() (net.Conn, error) {
 			}
 		}
 	}
-	return &ConnWrapper{conn}, nil
+	return &ConnWrapper{Conn: conn, gate: lw.gate}, nil
 }
 
 type Server struct {
@@ -124,7 +153,7 @@ type Server struct {
 	started    context.CancelFunc
 	ctx        context.Context
 	cancel     context.CancelFunc
-	wg         sync.WaitGroup
+	gate       *commandGate
 	// some components of the TCP server should be closed after the listener
 	stopped chan struct{}
 }
@@ -149,8 +178,9 @@ func New(config *Config, logger *flog.Logger, cp *checkpoint.Checkpoint) *Server
 		stopped:    make(chan struct{}),
 		ctx:        ctx,
 		cancel:     cancel,
+		gate:       &commandGate{},
 	}
-	s.wmux = &ServeMuxWrapper{mux: s.mux}
+	s.wmux = &ServeMuxWrapper{mux: s.mux, gate: s.gate}
 	return s
 }
 
@@ -203,12 +233,20 @@ func (s *Server) ListenAndServe() error {
 	return err
 }
 
-// Shutdown gracefully shuts down the server without interrupting any active connections.
-// Shutdown works by first closing all open listeners, then closing all idle connections,
-// and then waiting indefinitely for connections to return to idle and then shut down.
-// If the provided context expires before the shutdown is complete, Shutdown returns
-// the context's error, otherwise it returns any error returned from closing the Server's
-// underlying Listener(s).
+// Drain makes the server refuse new commands with ErrServerGone, except the ones
+// the rest of the cluster needs until this member has left, and waits until the
+// refused kind of commands already running have replied. It returns the error of
+// ctx when ctx is done first. The server keeps its connections until Shutdown.
+func (x *Server) Drain(ctx context.Context) error {
+	return x.gate.drain(ctx)
+}
+
+// Shutdown gracefully shuts down the server: it refuses every new command with
+// ErrServerGone, waits for the running ones to reply, then closes the listener and
+// the connections. If the provided context expires while commands are still running,
+// the connections are closed anyway and Shutdown returns the context's error,
+// otherwise it returns any error returned from closing the Server's underlying
+// Listener(s).
 func (s *Server) Shutdown(ctx context.Context) error {
 	select {
 	case <-s.ctx.Done():
@@ -224,7 +262,12 @@ func (s *Server) Shutdown(ctx context.Context) error {
 		return nil
 	}
 
-	var latestError error
+	// Closing the server closes its connections, so the replies come first.
+	latestError := s.gate.close(ctx)
+	if latestError != nil {
+		s.log.V(2).Printf("[ERROR] Closing the TCP server with commands still running: %v", latestError)
+	}
+
 	if err := s.server.Close(); err != nil {
 		// redcon returns "not serving" when Close lands before Serve has
 		// stored the listener; that Close is a no-op and would leave the
@@ -251,20 +294,6 @@ func (s *Server) Shutdown(ctx context.Context) error {
 	case <-ctx.Done():
 		s.log.V(2).Printf("[ERROR] Context has an error: %v", ctx.Err())
 		return ctx.Err()
-	}
-
-	done := make(chan struct{})
-	go func() {
-		s.wg.Wait()
-		close(done)
-	}()
-	select {
-	case <-ctx.Done():
-		if err := ctx.Err(); err != nil {
-			s.log.V(2).Printf("[ERROR] Context has an error: %v", err)
-			latestError = err
-		}
-	case <-done:
 	}
 
 	return latestError
@@ -308,5 +337,6 @@ func (s *Server) listenerWrapper(addr string) (*ListenerWrapper, error) {
 	return &ListenerWrapper{
 		Listener:        listener,
 		keepAlivePeriod: s.config.KeepAlivePeriod,
+		gate:            s.gate,
 	}, nil
 }

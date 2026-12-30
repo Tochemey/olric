@@ -13,6 +13,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 ### Fixed
 
 - A read on a key's owner returned the value as a slice of the storage's own memory. Changing the bytes of `GetResponse.Byte()` changed the stored value, despite `DMap.Get` documenting that the returned value is safe to modify, and a value kept after the read could later show bytes that a write or a compaction put in that memory. The owner now copies the value under the fragment lock, at one allocation per read.
+- `Olric.Shutdown` closed the connections while commands were still running on them, so their clients got an `EOF` instead of a reply. It now refuses new commands with `ErrServerGone`, waits for the running ones to reply, and only then stops the services, leaves the cluster and closes the connections, all within the context it is given. The drain comes before the leave: a member that had left but still accepted commands would act as an owner next to the new one, and both could grant the same lock. Until it has left, the member keeps serving the replica reads and writes, its part of a `Destroy` run by another member, the routing table exchange and the cluster metadata, so a healthy owner's writes do not fail because its backup is draining; it refuses incoming fragments, which stay with their sender. A call waiting for a lock is cancelled with `ErrServerGone` rather than waited for: it holds nothing yet, and locks already held are untouched. Such a call returned an error that did not match `ErrServerGone` before. Calls made through an `EmbeddedClient` of the member are not waited for.
 
 ### Changed
 
@@ -20,6 +21,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Upgrade notes
 
+- A command sent to a member that is shutting down can now fail with `ErrServerGone` where it failed with a connection error. Callers that retry on `ErrConnRefused` should retry on `ErrServerGone` too.
 - `CompareAndSwap` is a new method of the `DMap` interface, so a type outside this module that implements `DMap` must add it.
 - Members of the previous version do not know `DM.CAS`. During a rolling upgrade, a `CompareAndSwap` whose key an older member owns fails with an unknown command error until that member is upgraded.
 

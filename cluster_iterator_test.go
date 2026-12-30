@@ -442,3 +442,32 @@ func TestClusterIterator_RouteCopySafety(t *testing.T) {
 	require.Equal(t, originalPrimaryCount, len(newRoute.PrimaryOwners),
 		"Route should be a fresh copy, not affected by previous modifications")
 }
+
+// newReplicatedPair starts two members that hold a copy of every partition and
+// stores keyCount keys.
+func newReplicatedPair(t *testing.T, keyCount int) (db1, db2 *Olric, keys map[string]struct{}) {
+	t.Helper()
+
+	newConfig := func() *config.Config {
+		c := testutil.NewConfig()
+		c.ReplicaCount = 2
+		c.TriggerBalancerInterval = time.Millisecond
+		return c
+	}
+
+	cl := newTestCluster(t)
+	db1 = cl.addMemberWithConfig(t, newConfig())
+	db2 = cl.addMemberWithConfig(t, newConfig())
+	waitForPartitionOwners(t, []*Olric{db1, db2}, 1)
+
+	dm, err := db1.NewEmbeddedClient().NewDMap("mydmap")
+	require.NoError(t, err)
+
+	keys = make(map[string]struct{}, keyCount)
+	for i := range keyCount {
+		require.NoError(t, dm.Put(context.Background(), testutil.ToKey(i), i))
+		keys[testutil.ToKey(i)] = struct{}{}
+	}
+
+	return db1, db2, keys
+}

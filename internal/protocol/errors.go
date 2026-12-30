@@ -29,6 +29,10 @@ import (
 var ErrInvalidArgument = errors.New("invalid argument")
 var ErrNotCoordinator = errors.New("not coordinator (expected during coordinator transitions, will retry)")
 
+// ErrServerGone is returned by a member that is shutting down and no longer
+// accepts the command.
+var ErrServerGone = errors.New("server is gone")
+
 var GenericError = "ERR"
 
 var errorWithPrefix = struct {
@@ -43,6 +47,7 @@ var errorWithPrefix = struct {
 func init() {
 	SetError("INVALIDARGUMENT", ErrInvalidArgument)
 	SetError("NOTCOORDINATOR", ErrNotCoordinator)
+	SetError("SERVERGONE", ErrServerGone)
 }
 
 func SetError(prefix string, err error) {

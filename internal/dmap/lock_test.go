@@ -511,3 +511,45 @@ func TestDMap_plockLeaseCommandHandler_ErrNoSuchLock(t *testing.T) {
 	}
 	require.Error(t, err)
 }
+
+func TestDMap_CancelLockWaits(t *testing.T) {
+	cluster := testcluster.New(NewService)
+	s := cluster.AddMember(nil).(*Service)
+	defer cluster.Shutdown()
+
+	ctx := context.Background()
+	key := "lock.test.foo"
+	dm, err := s.NewDMap("lock.test")
+	require.NoError(t, err)
+
+	token, err := dm.Lock(ctx, key, nilTimeout, time.Second)
+	require.NoError(t, err)
+
+	result := make(chan error, 1)
+	go func() {
+		_, err := dm.Lock(ctx, key, nilTimeout, time.Minute)
+		result <- err
+	}()
+
+	select {
+	case err := <-result:
+		t.Fatalf("the waiter returned while the lock was held: %v", err)
+	case <-time.After(100 * time.Millisecond):
+	}
+
+	s.CancelLockWaits()
+
+	select {
+	case err := <-result:
+		require.ErrorIs(t, err, ErrServerGone)
+	case <-time.After(5 * time.Second):
+		t.Fatal("the waiter was not cancelled")
+	}
+
+	// A wait that would start now ends right away.
+	_, err = dm.Lock(ctx, key, nilTimeout, time.Minute)
+	require.ErrorIs(t, err, ErrServerGone)
+
+	// The lock itself is untouched, and the service still works.
+	require.NoError(t, dm.Unlock(ctx, key, token))
+}

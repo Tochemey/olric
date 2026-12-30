@@ -20,6 +20,7 @@ package olric
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -36,10 +37,15 @@ import (
 	"unsafe"
 
 	"github.com/hashicorp/memberlist"
+	"github.com/redis/go-redis/v9"
 	"github.com/stretchr/testify/require"
+	"github.com/tidwall/redcon"
 
 	"github.com/tochemey/olric/config"
 	"github.com/tochemey/olric/events"
+	"github.com/tochemey/olric/internal/cluster/partitions"
+	"github.com/tochemey/olric/internal/discovery"
+	"github.com/tochemey/olric/internal/protocol"
 	"github.com/tochemey/olric/internal/testutil"
 	"github.com/tochemey/olric/stats"
 )
@@ -1190,4 +1196,221 @@ func TestOlric_CoordinatorCrash_ConvergesWithinDetection(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, testutil.ToVal(i), value)
 	}
+}
+
+// shutdownWithRunningCommand starts to shut db down while a command runs on it
+// and returns once db refuses new commands. finish lets the command complete and
+// returns its outcome and the one of Shutdown.
+func shutdownWithRunningCommand(t *testing.T, db *Olric) (rdb *redis.Client, finish func() (command, shutdown error)) {
+	t.Helper()
+
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	db.server.ServeMux().HandleFunc("test.block", func(conn redcon.Conn, _ redcon.Command) {
+		close(entered)
+		<-release
+		conn.WriteString(protocol.StatusOK)
+	})
+
+	ctx := context.Background()
+	rdb = redis.NewClient(&redis.Options{Addr: db.name, MaxRetries: -1})
+	t.Cleanup(func() { _ = rdb.Close() })
+
+	command := make(chan error, 1)
+	go func() { command <- rdb.Do(ctx, "test.block").Err() }()
+	<-entered
+
+	shutdown := make(chan error, 1)
+	go func() { shutdown <- db.Shutdown(ctx) }()
+
+	unblock := sync.OnceFunc(func() { close(release) })
+	t.Cleanup(unblock)
+
+	require.Eventually(t, func() bool {
+		err := rdb.Do(ctx, protocol.Generic.Ping).Err()
+		return errors.Is(protocol.ConvertError(err), protocol.ErrServerGone)
+	}, 5*time.Second, time.Millisecond)
+
+	return rdb, func() (error, error) {
+		unblock()
+		return <-command, <-shutdown
+	}
+}
+
+func TestOlric_Shutdown_WaitsForRunningCommands(t *testing.T) {
+	db := newTestCluster(t).addMember(t)
+
+	_, finish := shutdownWithRunningCommand(t, db)
+	require.Equal(t, 1, db.rt.Discovery().NumMembers(), "the member left before its commands were drained")
+
+	commandErr, shutdownErr := finish()
+	require.NoError(t, commandErr, "the reply of a running command was lost")
+	require.NoError(t, shutdownErr)
+}
+
+func TestOlric_Shutdown_CancelsLockWaits(t *testing.T) {
+	db := newTestCluster(t).addMember(t)
+	ctx := context.Background()
+
+	c, err := NewClusterClient([]string{db.name})
+	require.NoError(t, err)
+	defer func() { _ = c.Close(ctx) }()
+
+	dm, err := c.NewDMap("mydmap")
+	require.NoError(t, err)
+
+	_, err = dm.Lock(ctx, "mykey", time.Second)
+	require.NoError(t, err)
+
+	result := make(chan error, 1)
+	go func() {
+		_, err := dm.Lock(ctx, "mykey", time.Minute)
+		result <- err
+	}()
+	<-time.After(200 * time.Millisecond)
+
+	shutdownCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+
+	require.NoError(t, db.Shutdown(shutdownCtx))
+	require.ErrorIs(t, <-result, ErrServerGone)
+}
+
+// A subscriber keeps its connection for as long as it likes, so it must not
+// count as a running command.
+func TestOlric_Shutdown_DoesNotWaitForSubscribers(t *testing.T) {
+	db := newTestCluster(t).addMember(t)
+	ctx := context.Background()
+
+	rdb := redis.NewClient(&redis.Options{Addr: db.name})
+	defer func() { _ = rdb.Close() }()
+
+	ps := rdb.Subscribe(ctx, "my-channel")
+	defer func() { _ = ps.Close() }()
+
+	_, err := ps.Receive(ctx)
+	require.NoError(t, err)
+
+	shutdownCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+
+	require.NoError(t, db.Shutdown(shutdownCtx))
+}
+
+// A backup owner that drains its own commands is still a member, so the writes
+// of a healthy partition owner must keep reaching it.
+func TestOlric_Shutdown_KeepsServingReplicaWritesWhileDraining(t *testing.T) {
+	newConfig := func() *config.Config {
+		c := testutil.NewConfig()
+		c.ReplicaCount = 2
+		c.WriteQuorum = 2
+		return c
+	}
+
+	cluster := newTestCluster(t)
+	db1 := cluster.addMemberWithConfig(t, newConfig())
+	db2 := cluster.addMemberWithConfig(t, newConfig())
+	ctx := context.Background()
+
+	dmc, err := db1.NewEmbeddedClient().NewDMap("mydmap")
+	require.NoError(t, err)
+	dm := dmc.(*EmbeddedDMap)
+
+	var keys []string
+	require.Eventually(t, func() bool {
+		keys = keys[:0]
+		for i := range 100 {
+			key := testutil.ToKey(i)
+			hkey := partitions.HKey(db1.hashFunc, "mydmap", key)
+			owner := db1.primary.PartitionByHKey(hkey).Owner()
+			backups := db1.backup.PartitionOwnersByHKey(hkey)
+			if owner.CompareByID(db1.rt.This()) && len(backups) == 1 && backups[0].CompareByID(db2.rt.This()) {
+				keys = append(keys, key)
+			}
+		}
+
+		return len(keys) > 0
+	}, 10*time.Second, 50*time.Millisecond)
+
+	_, finish := shutdownWithRunningCommand(t, db2)
+
+	for _, key := range keys {
+		require.NoError(t, dm.Put(ctx, key, "value"))
+	}
+
+	commandErr, shutdownErr := finish()
+	require.NoError(t, commandErr)
+	require.NoError(t, shutdownErr)
+}
+
+// Destroy runs on every member, so one that drains its own commands must still
+// destroy its copies: refusing would fail the Destroy of a healthy member.
+func TestOlric_Shutdown_KeepsServingDestroyWhileDraining(t *testing.T) {
+	db1, db2, keys := newReplicatedPair(t, 100)
+	ctx := context.Background()
+
+	dm, err := db1.NewEmbeddedClient().NewDMap("mydmap")
+	require.NoError(t, err)
+
+	_, finish := shutdownWithRunningCommand(t, db2)
+	require.NoError(t, dm.Destroy(ctx))
+
+	for partID := range db2.config.PartitionCount {
+		require.Zero(t, db2.primary.PartitionByID(partID).Length())
+		require.Zero(t, db2.backup.PartitionByID(partID).Length())
+	}
+
+	commandErr, shutdownErr := finish()
+	require.NoError(t, commandErr)
+	require.NoError(t, shutdownErr)
+
+	// Nothing came back when the survivor took the partitions over.
+	for key := range keys {
+		_, err = dm.Get(ctx, key)
+		require.ErrorIs(t, err, ErrKeyNotFound)
+	}
+}
+
+// The commands are drained before the member leaves the cluster. The other way
+// round, a partition gets a new owner while the leaving member still grants the
+// locks of that partition, so two callers can hold the same lock.
+func TestOlric_Shutdown_GrantsLockOnce(t *testing.T) {
+	db1, db2, _ := newReplicatedPair(t, 0)
+	ctx := context.Background()
+
+	dm, err := db1.NewEmbeddedClient().NewDMap("mydmap")
+	require.NoError(t, err)
+
+	owner := func(key string) discovery.Member {
+		return db1.primary.PartitionByHKey(partitions.HKey(db1.hashFunc, "mydmap", key)).Owner()
+	}
+
+	var keys []string
+	for i := range 100 {
+		if key := testutil.ToKey(i); owner(key).CompareByID(db2.rt.This()) {
+			keys = append(keys, key)
+		}
+	}
+	require.NotEmpty(t, keys)
+
+	rdb := redis.NewClient(&redis.Options{Addr: db2.name, MaxRetries: -1})
+	defer func() { _ = rdb.Close() }()
+	require.NoError(t, rdb.Ping(ctx).Err())
+
+	shutdown := make(chan error, 1)
+	go func() { shutdown <- db2.Shutdown(ctx) }()
+
+	for _, key := range keys {
+		require.Eventually(t, func() bool {
+			return owner(key).CompareByID(db1.rt.This())
+		}, 30*time.Second, time.Millisecond, "the partition has no new owner")
+
+		leaverErr := rdb.Process(ctx, protocol.NewLock("mydmap", key, 0.001).Command(ctx))
+		_, ownerErr := dm.Lock(ctx, key, time.Millisecond)
+
+		require.NoError(t, ownerErr, "the new owner did not grant the lock of %s", key)
+		require.Error(t, leaverErr, "the leaving member granted the lock of %s too", key)
+	}
+
+	require.NoError(t, <-shutdown)
 }

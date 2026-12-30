@@ -71,6 +71,12 @@ type Service struct {
 	ctx    context.Context
 	cancel context.CancelFunc
 
+	// lockWaitCtx ends the waits for a lock held by someone else. A child of
+	// ctx, cancelled on its own by CancelLockWaits before the member drains
+	// its running commands: a wait can last as long as its caller's deadline.
+	lockWaitCtx     context.Context
+	cancelLockWaits context.CancelFunc
+
 	// shutdownMtx guards closed against the wg.Add/wg.Wait race. Shutdown sets
 	// closed under this lock before calling wg.Wait, and spawn takes the same
 	// lock around wg.Add, so a background goroutine spawned from an untracked
@@ -117,6 +123,7 @@ func registerErrors() {
 
 func NewService(e *environment.Environment) (service.Service, error) {
 	ctx, cancel := context.WithCancel(context.Background())
+	lockWaitCtx, cancelLockWaits := context.WithCancel(ctx)
 	s := &Service{
 		config:  e.Get("config").(*config.Config),
 		client:  e.Get("client").(*server.Client),
@@ -130,9 +137,11 @@ func NewService(e *environment.Environment) (service.Service, error) {
 			engines: make(map[string]storage.Engine),
 			configs: make(map[string]map[string]interface{}),
 		},
-		dmaps:  make(map[string]*DMap),
-		ctx:    ctx,
-		cancel: cancel,
+		dmaps:           make(map[string]*DMap),
+		ctx:             ctx,
+		cancel:          cancel,
+		lockWaitCtx:     lockWaitCtx,
+		cancelLockWaits: cancelLockWaits,
 	}
 	if v := e.Get("syncstate"); v != nil {
 		s.syncState = v.(*syncstate.State)
@@ -269,6 +278,15 @@ func (x *Service) waitAsyncWrites(ctx context.Context) {
 		case <-ticker.C:
 		}
 	}
+}
+
+// CancelLockWaits makes the calls waiting for a lock held by someone else, and
+// the ones that would start to wait, return ErrServerGone. A waiter holds
+// nothing yet, so its caller can ask another member. The wait ends between two
+// attempts, so an attempt that acquires the lock still returns its token, and
+// the locks already held stay as they are.
+func (x *Service) CancelLockWaits() {
+	x.cancelLockWaits()
 }
 
 // Shutdown stops the service: it lets the async replication writes in flight

@@ -23,6 +23,7 @@ import (
 	"net"
 	"os"
 	"strconv"
+	"sync"
 	"testing"
 	"time"
 
@@ -31,6 +32,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"github.com/tidwall/redcon"
 
+	"github.com/tochemey/olric/internal/protocol"
 	"github.com/tochemey/olric/pkg/flog"
 )
 
@@ -345,4 +347,118 @@ func TestServer_ShutdownRightAfterStart(t *testing.T) {
 		require.NoError(t, err)
 		require.NoError(t, <-errCh)
 	}
+}
+
+// newRelease returns a channel for a handler to block on and the function that
+// closes it. The channel is closed at the end of the test too, so a failed check
+// is reported instead of hanging the shutdown of the server.
+func newRelease(t *testing.T) (release <-chan struct{}, unblock func()) {
+	t.Helper()
+
+	ch := make(chan struct{})
+	unblock = sync.OnceFunc(func() { close(ch) })
+	t.Cleanup(unblock)
+	return ch, unblock
+}
+
+// blockingCommand registers a handler for command that replies OK once release
+// is closed, sends the command through rdb and returns when the handler runs.
+// The outcome of the command is sent to the returned channel.
+func blockingCommand(t *testing.T, s *Server, rdb *redis.Client, command string, release <-chan struct{}) <-chan error {
+	t.Helper()
+
+	entered := make(chan struct{})
+	s.ServeMux().HandleFunc(command, func(conn redcon.Conn, _ redcon.Command) {
+		close(entered)
+		<-release
+		conn.WriteString(protocol.StatusOK)
+	})
+
+	result := make(chan error, 1)
+	go func() {
+		result <- rdb.Do(context.Background(), command).Err()
+	}()
+
+	<-entered
+	return result
+}
+
+// newNoRetryClient returns a client of s that reports the first outcome of a
+// command, so a test sees a lost reply instead of a retry hiding it.
+func newNoRetryClient(t *testing.T, s *Server) *redis.Client {
+	t.Helper()
+
+	rdb := redis.NewClient(&redis.Options{
+		Addr:       net.JoinHostPort(s.config.BindAddr, strconv.Itoa(s.config.BindPort)),
+		MaxRetries: -1,
+	})
+	t.Cleanup(func() { _ = rdb.Close() })
+	return rdb
+}
+
+func TestServer_Shutdown_WaitsForRunningCommands(t *testing.T) {
+	// One command of each kind the gate counts.
+	for _, command := range []string{protocol.DMap.Get, protocol.DMap.PutEntry} {
+		t.Run(command, func(t *testing.T) {
+			s := newServer(t)
+			rdb := newNoRetryClient(t, s)
+			s.ServeMux().HandleFunc(protocol.DMap.GetEntry, func(conn redcon.Conn, _ redcon.Command) {
+				conn.WriteString(protocol.StatusOK)
+			})
+
+			release, unblock := newRelease(t)
+			running := blockingCommand(t, s, rdb, command, release)
+
+			done := make(chan error, 1)
+			go func() {
+				done <- s.Shutdown(context.Background())
+			}()
+
+			require.Eventually(t, func() bool {
+				return s.gate.phase.Load() == phaseClosed
+			}, 5*time.Second, time.Millisecond)
+
+			// Served by a draining server, refused by a closing one.
+			err := rdb.Do(context.Background(), protocol.DMap.GetEntry).Err()
+			require.ErrorIs(t, protocol.ConvertError(err), protocol.ErrServerGone)
+
+			unblock()
+			require.NoError(t, <-running, "the reply of a running command was lost")
+			require.NoError(t, <-done)
+		})
+	}
+}
+
+func TestServer_Shutdown_RunningCommandsBoundedByContext(t *testing.T) {
+	s := newServer(t)
+	release := make(chan struct{})
+	defer close(release)
+	running := blockingCommand(t, s, newNoRetryClient(t, s), protocol.DMap.Get, release)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+
+	require.ErrorIs(t, s.Shutdown(ctx), context.DeadlineExceeded)
+	require.Error(t, <-running)
+}
+
+func TestServer_Shutdown_WaitsForRunningCommands_TLS(t *testing.T) {
+	s, rdb := newTLSServerWithPreConditionFunc(t, nil)
+	<-s.StartedCtx.Done()
+
+	release, unblock := newRelease(t)
+	running := blockingCommand(t, s, rdb, protocol.DMap.Get, release)
+
+	done := make(chan error, 1)
+	go func() {
+		done <- s.Shutdown(context.Background())
+	}()
+
+	require.Eventually(t, func() bool {
+		return s.gate.phase.Load() == phaseClosed
+	}, 5*time.Second, time.Millisecond)
+
+	unblock()
+	require.NoError(t, <-running)
+	require.NoError(t, <-done)
 }
